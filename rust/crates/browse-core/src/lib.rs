@@ -4,7 +4,13 @@
 //! of them; and the binary wires everything together.
 
 pub mod driver;
+pub mod files;
 pub mod image;
+pub mod rand;
+pub mod sys;
+#[cfg(feature = "testing")]
+pub mod testing;
+pub mod time;
 
 pub use driver::{
     Arg, BodyKind, BrowserDriver, BrowserEvent, CallOptions, CaptureDriver, CloseReason, ConsoleEntry, ConsoleEvent,
@@ -14,12 +20,24 @@ pub use driver::{
     NetworkEvent, NetworkOptions, NetworkRequest, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, Rect, RemoteRef,
     RequestId,
     ResponseHead, Returns, Screencast, ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription,
-    TabDriver, TabPolicy, TargetId, UserPresence, Viewport, ViewportOverride, World,
+    TabDriver, TabPolicy, TargetId, Viewport, ViewportOverride, World,
 };
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// A tool's failure the agent can act on, returned as a tool error result instead of a transport error.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct UserError(pub String);
+
+#[macro_export]
+macro_rules! bail_user {
+    ($($arg:tt)*) => {
+        return Err(::anyhow::Error::new($crate::UserError(format!($($arg)*))))
+    };
+}
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -133,7 +151,7 @@ impl TabOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TabInfo {
     pub tab: TabId,
     pub url: String,
@@ -154,6 +172,13 @@ pub struct TabInfo {
     pub options: TabOptions,
 }
 
+impl TabInfo {
+    /// A minimal `TabInfo` for tests and synthetic single-tab fixtures.
+    pub fn simple(tab: TabId) -> Self {
+        Self { tab, ..Self::default() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandoffInfo {
     pub message: String,
@@ -168,7 +193,6 @@ pub struct HandoffResult {
     pub note: Option<String>,
 }
 
-/// Why an action is refused on a tab opened with `readOnly`.
 /// An MCP outputSchema for a tool's JSON object result. Kept loose on purpose: it tells agents what comes back, while
 /// results may carry more keys than it lists.
 pub fn output_schema(properties: Value, required: &[&str]) -> Value {
@@ -179,6 +203,58 @@ pub fn output_schema(properties: Value, required: &[&str]) -> Value {
     schema
 }
 
+/// Where `value` breaks `schema`, for the subset output schemas use (`type`, `properties`, `required`, `items`), or
+/// None when it conforms. Clients that validate structured content against the output schema reject such results.
+pub fn schema_mismatch(schema: &Value, value: &Value) -> Option<String> {
+    mismatch_at(schema, value, "")
+}
+
+fn mismatch_at(schema: &Value, value: &Value, path: &str) -> Option<String> {
+    if let Some(expected) = schema.get("type") {
+        let types: Vec<&str> = match expected {
+            Value::String(t) => vec![t.as_str()],
+            Value::Array(ts) => ts.iter().filter_map(Value::as_str).collect(),
+            _ => vec![],
+        };
+        let matches = |t: &str| match t {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "null" => value.is_null(),
+            _ => true,
+        };
+        if !types.is_empty() && !types.iter().any(|t| matches(t)) {
+            return Some(format!("{} must be {}, got {value}", if path.is_empty() { "the result" } else { path }, types.join(" or ")));
+        }
+    }
+    if let Value::Object(object) = value {
+        for key in schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if !object.contains_key(key) {
+                return Some(format!("{path}/{key} is required but missing"));
+            }
+        }
+        if let Some(Value::Object(properties)) = schema.get("properties") {
+            for (key, inner) in object {
+                if let Some(problem) = properties.get(key).and_then(|s| mismatch_at(s, inner, &format!("{path}/{key}"))) {
+                    return Some(problem);
+                }
+            }
+        }
+    }
+    if let (Value::Array(items), Some(item_schema)) = (value, schema.get("items")) {
+        for (i, item) in items.iter().enumerate() {
+            if let Some(problem) = mismatch_at(item_schema, item, &format!("{path}/{i}")) {
+                return Some(problem);
+            }
+        }
+    }
+    None
+}
+
+/// Why an action is refused on a tab opened with `readOnly`.
 pub fn read_only_refusal(command: &str) -> String {
     format!(
         "browse blocked {command}: this tab is read-only. Read-only tabs can take snapshots and screenshots, read page information and subscribe to events. Open a tab without readOnly to interact with pages."
@@ -215,22 +291,19 @@ pub trait Browser: Send + Sync {
     }
 }
 
-/// Per-tab state tools keep between calls (snapshot refs, network capture, ...), keyed by a crate-chosen string.
+/// Per-tab state tools keep between calls (snapshot refs, network capture, execute state, ...), keyed by type.
 #[derive(Default)]
-pub struct TabState(Mutex<HashMap<String, Box<dyn Any + Send>>>);
+pub struct TabState(Mutex<HashMap<TypeId, Box<dyn Any + Send>>>);
 
 impl TabState {
-    pub fn inner(&self) -> &Mutex<HashMap<String, Box<dyn Any + Send>>> {
-        &self.0
-    }
-
-    pub async fn get_or_insert<T: Clone + Send + 'static>(&self, key: &str, make: impl FnOnce() -> T) -> T {
+    pub async fn get_or_insert<T: Clone + Send + 'static>(&self, make: impl FnOnce() -> T) -> T {
         let mut map = self.0.lock().await;
-        if let Some(value) = map.get(key).and_then(|v| v.downcast_ref::<T>()) {
+        let key = TypeId::of::<T>();
+        if let Some(value) = map.get(&key).and_then(|v| v.downcast_ref::<T>()) {
             return value.clone();
         }
         let value = make();
-        map.insert(key.to_string(), Box::new(value.clone()));
+        map.insert(key, Box::new(value.clone()));
         value
     }
 }
@@ -376,6 +449,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn schema_mismatch_finds_wrong_types_and_missing_keys() {
+        let schema = output_schema(
+            json!({ "clicked": { "type": "string" }, "urlChanged": { "type": "object" }, "filled": { "type": "array", "items": { "type": "object" } } }),
+            &["filled"],
+        );
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [{}], "clicked": "a", "extra": 1 })), None);
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [], "clicked": { "x": 1 } })).as_deref(), Some(r#"/clicked must be string, got {"x":1}"#));
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [], "urlChanged": true })).as_deref(), Some("/urlChanged must be object, got true"));
+        assert_eq!(schema_mismatch(&schema, &json!({ "clicked": "a" })).as_deref(), Some("/filled is required but missing"));
+        assert_eq!(schema_mismatch(&schema, &json!({ "filled": [1] })).as_deref(), Some("/filled/0 must be object, got 1"));
+        assert_eq!(schema_mismatch(&json!({ "type": "integer" }), &json!(1.5)).as_deref(), Some("the result must be integer, got 1.5"));
+    }
 
     #[test]
     fn a_digit_only_string_is_the_number_it_spells() {

@@ -45,13 +45,20 @@ pub fn parse(args: &[String]) -> anyhow::Result<Options> {
             i += 1;
             Ok(value)
         };
+        let switch = |name: &str| -> anyhow::Result<bool> {
+            match inline.as_deref() {
+                None | Some("true") => Ok(true),
+                Some("false") => Ok(false),
+                Some(other) => bail!("{name} takes no value, or =true or =false; got {other:?}"),
+            }
+        };
         match flag.as_str() {
             "--app" => options.app = Some(value("--app")?),
             "--profile" => options.profile = Some(value("--profile")?),
             "--url" => options.url = Some(value("--url")?),
-            "--dedicated" => options.dedicated = true,
-            "--headless" => options.headless = true,
-            "--relaunch" => options.relaunch = true,
+            "--dedicated" => options.dedicated = switch("--dedicated")?,
+            "--headless" => options.headless = switch("--headless")?,
+            "--relaunch" => options.relaunch = switch("--relaunch")?,
             other => bail!("Unknown option {other} for firefox. Run `browse --help`."),
         }
     }
@@ -89,8 +96,10 @@ fn resolve_app(discovery: &Discovery, wanted: Option<&str>, recorded: &[Recorded
             App::at(Path::new(wanted)).ok_or_else(|| format!("--app {wanted:?} is neither firefox, dev, nightly or zen, nor a Firefox app or executable. {}", list()))
         }
         None => {
-            let remembered = recorded.iter().filter_map(|r| r.kind()).find_map(|kind| installed.iter().find(|a| a.kind == kind));
-            remembered.or(installed.first()).cloned().ok_or_else(list)
+            let remembered = recorded.iter().filter_map(|r| r.kind()).find_map(|kind| installed.iter().find(|a| a.kind == kind)).cloned();
+            // A Firefox named by path (`--app ~/firefox/firefox`) isn't among the installed ones.
+            let custom = || recorded.iter().find_map(|r| App::at(&r.exe));
+            remembered.or_else(custom).or_else(|| installed.first().cloned()).ok_or_else(list)
         }
     }
 }
@@ -581,6 +590,9 @@ mod tests {
         assert!(parse(&args(&["--bogus"])).is_err());
         assert!(parse(&args(&["--dedicated", "--profile", "x"])).is_err());
         assert!(parse(&args(&["--headless", "--relaunch"])).is_err());
+        assert_eq!(parse(&args(&["--relaunch=false", "--headless=false", "--dedicated=false"])).unwrap(), Options::default());
+        assert!(parse(&args(&["--relaunch=true"])).unwrap().relaunch);
+        assert!(parse(&args(&["--relaunch=yes"])).is_err());
     }
 
     #[test]
@@ -614,6 +626,11 @@ mod tests {
         let by_path = resolve_app(&discovery, Some(dir.join("Zen.app").to_str().unwrap()), &[]).unwrap();
         assert_eq!(by_path.bundle, Some(dir.join("Zen.app")));
         assert!(resolve_app(&Discovery::none(), None, &[]).unwrap_err().contains("No Firefox"));
+        let custom = dir.join("firefox-custom");
+        std::fs::write(&custom, b"").unwrap();
+        let record = RecordedFirefox { app: "firefox".into(), exe: custom.clone(), profile: "/p".into(), dedicated: false, headless: false, name: None, prefs_added: false };
+        assert_eq!(resolve_app(&discovery, None, std::slice::from_ref(&record)).unwrap().exe, custom, "a recorded Firefox outside the installed ones");
+        assert_eq!(resolve_app(&Discovery::none(), None, &[record]).unwrap().exe, custom);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -59,7 +59,6 @@ struct WorldCache {
 pub struct Element {
     pub frame: String,
     pub handle: RemoteRef,
-    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,11 +343,14 @@ impl TabPage {
             (state.dialog.clone(), state.dialog_seq)
         };
         let dialog = dialog.ok_or_else(|| anyhow!("No dialog is open on this tab."))?;
-        self.shared
-            .driver
-            .answer_dialog(accept, prompt_text)
-            .await
-            .map_err(driver_error)?;
+        match self.shared.driver.answer_dialog(accept, prompt_text).await {
+            Ok(()) => {}
+            Err(DriverError::NoDialog) => {
+                self.shared.vanished(seq);
+                bail!("No dialog was left to answer: the {} dialog ({:?}) had already closed in the browser. The tab is no longer paused.", dialog.kind.as_str(), dialog.message);
+            }
+            Err(error) => return Err(driver_error(error)),
+        }
         // The page may already have opened its next dialog (Firefox answers only once the script went on): that one
         // stays open.
         self.shared.answered(seq, accept, false);
@@ -535,7 +537,7 @@ impl TabPage {
         }
     }
 
-    pub async fn call_driver(
+    pub(crate) async fn call_driver(
         &self,
         receiver: &Receiver,
         declaration: &str,
@@ -631,7 +633,6 @@ impl TabPage {
         match self.call(frame, method, args, false, injected).await? {
             Evaluated::Node(handle) => Ok(ElementOr::Element(Element {
                 frame: frame.to_string(),
-                generation: handle.document.0,
                 handle,
             })),
             Evaluated::Json(Value::String(status)) => Ok(ElementOr::Status(status)),
@@ -663,9 +664,53 @@ impl TabPage {
         self.track_transient(handle.clone());
         Ok(Element {
             frame: handle.frame.as_str().to_string(),
-            generation: handle.document.0,
             handle,
         })
+    }
+
+    /// Walks iframe owners between `element.frame` and the main frame, shifting `local` into main-frame viewport CSS
+    /// coordinates and returning each enclosing iframe element alongside its shifted coordinate.
+    pub(crate) async fn offset_to_page(&self, element: &Element, mut point: crate::human::Point) -> Result<(crate::human::Point, Vec<(Element, crate::human::Point)>)> {
+        let main = self.main_frame();
+        let mut chain = Vec::new();
+        let mut frame = element.frame.clone();
+        while frame != main {
+            let owner = self.frame_owner(&frame).await?;
+            let offset = self.call_element(&owner, "frameOffset", vec![], false).await?;
+            point.x += offset["x"].as_f64().unwrap_or(0.0);
+            point.y += offset["y"].as_f64().unwrap_or(0.0);
+            frame = owner.frame.clone();
+            chain.push((owner, point));
+            if chain.len() > 16 {
+                bail!("iframes nested too deeply");
+            }
+        }
+        Ok((point, chain))
+    }
+
+    /// Scrolls `element` into view using browse's isolated-world helper.
+    pub async fn scroll_element_into_view(&self, element: &Element) -> Result<()> {
+        self.call_element(element, "scrollIntoView", vec![], false).await?;
+        Ok(())
+    }
+
+    /// The element's bounding box in main-frame viewport CSS pixels, walking through any enclosing iframes.
+    pub async fn element_rect_in_page(&self, element: &Element) -> Result<(f64, f64, f64, f64)> {
+        if element.frame != self.main_frame() {
+            // Inside an iframe only what its own viewport shows is painted.
+            let _ = self.scroll_element_into_view(element).await;
+        }
+        let rect = self.call_element(element, "rect", vec![], false).await?;
+        let (Some(x), Some(y), Some(width), Some(height)) =
+            (rect["x"].as_f64(), rect["y"].as_f64(), rect["width"].as_f64(), rect["height"].as_f64())
+        else {
+            browse_core::bail_user!("the element has no box");
+        };
+        if width <= 0.0 || height <= 0.0 {
+            browse_core::bail_user!("the element has no visible size");
+        }
+        let (origin, _) = self.offset_to_page(element, crate::human::Point { x, y }).await?;
+        Ok((origin.x, origin.y, width, height))
     }
 
     pub async fn adopt_main_world(&self, element: &Element) -> Result<RemoteRef> {
@@ -828,6 +873,21 @@ impl Shared {
         }
     }
 
+    /// The browser has no dialog open while browse still records dialog `seq`: its close was never reported.
+    fn vanished(&self, seq: u64) {
+        let current = {
+            let mut state = self.state.lock().unwrap();
+            let current = state.dialog_seq == seq;
+            if current {
+                state.close_events = seq;
+            }
+            current
+        };
+        if current {
+            self.clear_dialog(None, false);
+        }
+    }
+
     fn clear_dialog(&self, accepted: Option<bool>, auto: bool) {
         let mut state = self.state.lock().unwrap();
         let auto = auto || std::mem::take(&mut state.answering_auto);
@@ -978,8 +1038,10 @@ impl Shared {
                     let shared = self.clone();
                     tokio::spawn(async move {
                         let prompt = (accept && dialog.kind == DialogKind::Prompt).then_some(prompt_text.as_str());
-                        if shared.driver.answer_dialog(accept, prompt).await.is_ok() {
-                            shared.answered(seq, accept, true);
+                        match shared.driver.answer_dialog(accept, prompt).await {
+                            Ok(()) => shared.answered(seq, accept, true),
+                            Err(DriverError::NoDialog) => shared.vanished(seq),
+                            Err(_) => {}
                         }
                     });
                 }
@@ -989,7 +1051,8 @@ impl Shared {
                 // after the page already opened the next one, which must stay open.
                 let current = {
                     let mut state = self.state.lock().unwrap();
-                    state.close_events += 1;
+                    // Never more closes than opens: a close for a dialog already counted closed changes nothing.
+                    state.close_events = (state.close_events + 1).min(state.dialog_seq);
                     state.close_events == state.dialog_seq
                 };
                 if current {
@@ -1054,6 +1117,8 @@ mod tests {
         /// A dialog the page opens as soon as the current one is answered.
         next: Mutex<Option<Dialog>>,
         late: bool,
+        /// The browser shows no dialog: its close was never reported.
+        gone: bool,
     }
 
     #[async_trait::async_trait]
@@ -1128,6 +1193,9 @@ mod tests {
             Ok(browse_core::DragOutcome::NotDraggable)
         }
         async fn answer_dialog(&self, accept: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
+            if self.gone {
+                return Err(DriverError::NoDialog);
+            }
             if self.late {
                 // As Chrome can: answered at once, then the next dialog opens before the first one's close arrives.
                 let events = self.events.clone();
@@ -1161,7 +1229,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_auto_answered_dialog_is_reported_as_auto_even_when_its_close_comes_first() {
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         page.set_dialog_policy(Some(DialogPolicy::Accept), None);
         let dialog = Dialog { kind: DialogKind::Confirm, message: "Proceed?".into(), default_prompt: String::new(), url: "about:blank".into() };
@@ -1192,7 +1260,7 @@ mod tests {
 
     async fn answer_then_next(late: bool) {
         let confirm = Dialog { kind: DialogKind::Confirm, message: "second".into(), default_prompt: String::new(), url: "about:blank".into() };
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(Some(confirm)), late });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(Some(confirm)), late, gone: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         let alert = Dialog { kind: DialogKind::Alert, message: "first".into(), default_prompt: String::new(), url: "about:blank".into() };
         tab.events.send(PageEvent::DialogOpened(alert)).unwrap();
@@ -1202,6 +1270,64 @@ mod tests {
         assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| p.dialog().is_some_and(|d| d.message == "second")).await);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(page.dialog().map(|d| d.message), Some("second".to_string()), "the second dialog is still open (late: {late})");
+    }
+
+    fn dialog(message: &str) -> Dialog {
+        Dialog { kind: DialogKind::Alert, message: message.into(), default_prompt: String::new(), url: "about:blank".into() }
+    }
+
+    /// The next dialog opens and closes, and the tab sees it close: the count of closes is back in step.
+    async fn next_dialog_closes(tab: &EarlyCloseTab, page: &Arc<TabPage>) {
+        tab.events.send(PageEvent::DialogOpened(dialog("next"))).unwrap();
+        assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| p.dialog().is_some_and(|d| d.message == "next")).await);
+        tab.events.send(PageEvent::DialogClosed { accepted: true }).unwrap();
+        assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| p.dialog().is_none()).await, "the next dialog's close clears it");
+    }
+
+    #[tokio::test]
+    async fn a_dialog_the_browser_no_longer_shows_is_forgotten_when_answering_it() {
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: true });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        tab.events.send(PageEvent::DialogOpened(dialog("lost"))).unwrap();
+        assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| p.dialog().is_some()).await);
+        let error = page.handle_dialog(true, None).await.unwrap_err().to_string();
+        assert!(error.contains("No dialog was left to answer"), "{error}");
+        assert!(page.dialog().is_none());
+        page.ensure_no_dialog().unwrap();
+        next_dialog_closes(&tab, &page).await;
+    }
+
+    #[tokio::test]
+    async fn a_dialog_the_browser_no_longer_shows_is_forgotten_by_the_auto_policy() {
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: true });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        page.set_dialog_policy(Some(DialogPolicy::Accept), None);
+        tab.events.send(PageEvent::DialogOpened(dialog("lost"))).unwrap();
+        let opened = |p: &TabPage| p.events_since(0).iter().any(|e| matches!(e, TabEvent::Dialog(_)));
+        assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| opened(p) && p.dialog().is_none()).await);
+        page.set_dialog_policy(None, None);
+        next_dialog_closes(&tab, &page).await;
+    }
+
+    #[tokio::test]
+    async fn a_dialog_whose_frame_was_removed_counts_as_closed() {
+        // The driver reports a close for a dialog whose iframe went away, then the page opens and closes another.
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        tab.events.send(PageEvent::DialogOpened(dialog("framed"))).unwrap();
+        assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| p.dialog().is_some()).await);
+        tab.events.send(PageEvent::DialogClosed { accepted: false }).unwrap();
+        assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| p.dialog().is_none()).await);
+        next_dialog_closes(&tab, &page).await;
+    }
+
+    #[tokio::test]
+    async fn a_close_with_no_dialog_left_to_close_is_ignored() {
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        tab.events.send(PageEvent::DialogClosed { accepted: true }).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        next_dialog_closes(&tab, &page).await;
     }
 
     #[test]

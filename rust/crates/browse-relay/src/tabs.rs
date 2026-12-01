@@ -21,7 +21,7 @@ use crate::protocol::{CAPABILITY_TAB_RELEASE, CAPABILITY_TAB_WINDOWS};
 const DIRECT_WINDOWS: &str = "newWindow and windowOf work in browsers browse reaches through its extension, not in a directly driven one (Firefox); open the tab without them.";
 use crate::relay::{KnownOwner, Owner, Relay, Tab};
 use crate::rlog;
-use crate::util::short_url;
+use crate::protocol::short_url;
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -148,6 +148,24 @@ fn place(params: &mut Value, new_window: bool, beside: Option<i64>, follow: Vec<
     }
 }
 
+/// Clears a tab's `closing` mark unless its close went through: on an error, and when a caller's own timeout
+/// drops the close before it finishes.
+struct Closing<'a> {
+    relay: &'a Relay,
+    tab: i64,
+    done: bool,
+}
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        if !self.done
+            && let Some(entry) = self.relay.st().tabs.get_mut(&self.tab)
+        {
+            entry.closing = false;
+        }
+    }
+}
+
 impl Relay {
     /// Attaches the debugger (unless it already is), sets the tab up and publishes it.
     pub async fn setup_tab(self: &Arc<Self>, attach: Attach) -> anyhow::Result<i64> {
@@ -180,7 +198,7 @@ impl Relay {
             options: attach.options.clone(),
             opener: attach.opener,
             state: attach.state.clone(),
-            created_at: attach.created_at.clone().unwrap_or_else(crate::util::now_iso),
+            created_at: attach.created_at.clone().unwrap_or_else(browse_core::time::now_iso),
             chosen: None,
         });
         if reclaimed && owner == Owner::Relay && !url_allowed(&options, &url) {
@@ -229,10 +247,9 @@ impl Relay {
                     crashed: false,
                     main_frame: Some(target_id.clone()),
                     last_used: Instant::now(),
-                    last_used_at: crate::util::now_iso(),
+                    last_used_at: browse_core::time::now_iso(),
                     focused: false,
                     fresh_popup: attach.fresh_popup,
-                    blanking: 0,
                     protected_ui: false,
                     unattachable: false,
                     closing: false,
@@ -309,7 +326,7 @@ impl Relay {
             if let Some(removed) = &removed
                 && !st.reconnect_owners.contains_key(&removed.target_id)
             {
-                st.remember_gone(tab, lost_reason(reason).to_string(), removed.state.clone());
+                st.remember_gone(tab, removed.chosen.clone(), lost_reason(reason).to_string(), removed.state.clone());
             }
             removed
         };
@@ -542,47 +559,30 @@ impl Relay {
             entry.closing = true;
             (entry.owner, entry.backend.clone(), entry.target_id.clone())
         };
+        let mut closing = Closing { relay: self, tab, done: false };
         if let crate::relay::Backend::Direct(entry) = backend {
             let target = browse_core::TargetId::from(target_id);
             let closed = tokio::time::timeout(Duration::from_secs(10), entry.driver.close(&target)).await;
             match closed {
                 Ok(Ok(())) | Ok(Err(browse_core::DriverError::Closed(_) | browse_core::DriverError::Stale)) => {}
-                Ok(Err(error)) => {
-                    if let Some(entry) = self.st().tabs.get_mut(&tab) {
-                        entry.closing = false;
-                    }
-                    bail!("Couldn't close tab {tab}: {error}");
-                }
-                Err(_) => {
-                    if let Some(entry) = self.st().tabs.get_mut(&tab) {
-                        entry.closing = false;
-                    }
-                    bail!("The browser didn't close tab {tab} within 10 s");
-                }
+                Ok(Err(error)) => bail!("Couldn't close tab {tab}: {error}"),
+                Err(_) => bail!("The browser didn't close tab {tab} within 10 s"),
             }
+            closing.done = true;
             self.remove_tab(tab, Release { gone: true, ..Release::default() }, reason);
             return Ok("closed");
         }
-        let failed = |relay: &Self| {
-            if let Some(entry) = relay.st().tabs.get_mut(&tab) {
-                entry.closing = false;
-            }
-        };
         if owner == Owner::User {
-            if let Err(error) = self.detach_tab(tab, "released").await {
-                failed(self);
-                return Err(error);
-            }
+            self.detach_tab(tab, "released").await?;
+            closing.done = true;
             return Ok("released");
         }
         match self.ext_tab(tab, "tabs.remove", json!({})).await {
             Ok(_) => {}
             Err(RpcError::Remote(message)) if crate::relay::missing_tab(&message) => {}
-            Err(error) => {
-                failed(self);
-                return Err(error.into());
-            }
+            Err(error) => return Err(error.into()),
         }
+        closing.done = true;
         self.remove_tab(tab, Release { gone: true, ..Release::default() }, reason);
         Ok("closed")
     }

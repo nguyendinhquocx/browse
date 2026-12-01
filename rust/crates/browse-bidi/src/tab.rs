@@ -511,7 +511,9 @@ impl Shared {
             "browsingContext.userPromptClosed" => {
                 {
                     let mut state = self.state.lock().unwrap();
-                    if !state.frames.contains_key(&context) || state.dialog.take().is_none() {
+                    // Firefox reports the close after contextDestroyed when the prompt's frame was removed.
+                    let ours = state.frames.contains_key(&context) || state.dialog.as_ref() == Some(&context);
+                    if !ours || state.dialog.take().is_none() {
                         return;
                     }
                 }
@@ -1216,7 +1218,7 @@ impl TabDriver for BiDiTabDriver {
             }
             Err(error) if error.code() == Some("no such alert") => {
                 self.shared.state.lock().unwrap().dialog = None;
-                Err(DriverError::Protocol("no dialog is open".into()))
+                Err(DriverError::NoDialog)
             }
             Err(error) => Err(self.shared.frame_error(error, &context)),
         }

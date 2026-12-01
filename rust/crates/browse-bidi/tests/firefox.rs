@@ -297,6 +297,7 @@ async fn dialogs_pause_and_answer() {
 <button id="confirm" onclick="document.title = String(confirm('Sure?'))">Ask</button>
 <button id="prompt" onclick="document.title = 'name=' + prompt('Name?', 'Dax')">Name</button>
 <button id="alert" onclick="alert('Hello'); document.title = 'alerted'">Alert</button>
+<button id="hover-alert" onmouseenter="alert('Hovered')" onclick="this.textContent = 'hit'">Hover</button>
 <iframe title="Framed" src="{}"></iframe>"#,
             h.server.other_origin("/framed-alert")
         ),
@@ -319,6 +320,13 @@ async fn dialogs_pause_and_answer() {
     assert_eq!(status["dialog"]["defaultPrompt"], "Dax", "{status}");
     h.ok("dialog", json!({ "action": "accept", "promptText": "Zed" })).await;
     assert_eq!(h.eval("document.title").await, "name=Zed");
+
+    // A dialog the pointer's arrival opens stops the click before the press.
+    let stopped = h.json("click", json!({ "selector": "#hover-alert" })).await;
+    assert_eq!(stopped["dialog"]["message"], "Hovered", "{stopped}");
+    assert!(stopped.get("clicked").is_none(), "{stopped}");
+    h.ok("dialog", json!({ "action": "accept" })).await;
+    assert_eq!(h.eval("document.getElementById('hover-alert').textContent").await, "Hover");
 
     // A dialog from a cross-origin iframe is answered in that frame's context.
     let clicked = h.json("click", json!({ "selector": "iframe[title=Framed] >> frame >> role=button" })).await;
@@ -393,6 +401,24 @@ async fn keys_scroll_waits_hover_select_and_drag() {
     assert!(down["scrollY"].as_f64().unwrap() > 100.0, "{down}");
     let timeout = h.err("wait_for", json!({ "selector": "#missing", "timeout": 300 })).await;
     assert!(timeout.contains("Timed out"), "{timeout}");
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actions_scroll_only_when_the_element_is_out_of_view() {
+    let h = harness!();
+    let url = h.server.page(
+        "/scroll",
+        r#"<!doctype html><div style="height:400px"></div><button id="near" onclick="this.textContent = 'clicked'">Near</button>
+<div id="box" style="height:100px; overflow:auto"><div style="height:500px"></div><button id="inner" onclick="this.textContent = 'clicked'">Inner</button></div>
+<div style="height:3000px"></div>"#,
+    );
+    h.json("navigate", json!({ "url": url })).await;
+    h.eval("window.scrollTo(0, 300)").await;
+    h.ok("click", json!({ "selector": "#near" })).await;
+    assert_eq!(h.eval("[scrollY, document.getElementById('near').textContent]").await, json!([300, "clicked"]), "a visible element stays where it is");
+    h.ok("click", json!({ "selector": "#inner" })).await;
+    assert_eq!(h.eval("[document.getElementById('box').scrollTop > 0, document.getElementById('inner').textContent]").await, json!([true, "clicked"]));
     h.finish().await;
 }
 

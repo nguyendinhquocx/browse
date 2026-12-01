@@ -372,24 +372,27 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let options = pointer_options(&args, true);
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
-            let at = match (&spec, point) {
+            let (label, at) = match (&spec, point) {
                 (Some(spec), _) => {
                     let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
-                    out.insert("clicked".into(), target_label(spec, &resolved.label));
-                    at
+                    (Some(target_label(spec, &resolved.label)), at)
                 }
                 (None, Some(point)) => {
                     if let Some((width, height)) = input.viewport_size().await
                         && (point.x < 0.0 || point.y < 0.0 || point.x > width || point.y > height) {
                             bail!("x/y ({}, {}) is outside the viewport ({width}×{height} CSS pixels); x/y are viewport coordinates. Scroll first, or click a ref", point.x, point.y);
                         }
-                    out.insert("clicked".into(), json!({ "x": point.x, "y": point.y }));
-                    point
+                    (None, point)
                 }
                 (None, None) => unreachable!(),
             };
             let held = actions::with_modifiers(input, &modifiers).await?;
-            input.click(at, &button, count).await?;
+            let clicked = input.click(at, &button, count).await;
+            // A dialog that opened before the press (on mouseenter, say) stopped the click.
+            if let Some(label) = label.filter(|_| input.pressed()) {
+                out.insert("clicked".into(), label);
+            }
+            clicked?;
             actions::release_modifiers(input, &held).await?;
             Ok(())
         })
@@ -1166,13 +1169,12 @@ async fn upload_through_file_chooser(
                 if frame.as_str() != resolved.element.frame {
                     bail!("the file chooser opened in a different frame than {name}");
                 }
-                if handle.document.0 != resolved.element.generation {
+                if handle.document != resolved.element.handle.document {
                     bail!("the frame navigated before the file chooser opened");
                 }
                 c.page.track_transient(handle.clone());
                 Ok(crate::page::Element {
                     frame: handle.frame.as_str().to_string(),
-                    generation: handle.document.0,
                     handle,
                 })
             }
@@ -1331,10 +1333,10 @@ impl Sentinel {
     /// None when a private folder or file can't be made or written; the upload then copies instead.
     fn create() -> Option<Sentinel> {
         for _ in 0..4 {
-            let suffix = random_hex(8)?;
-            let nonce = random_hex(32)?;
+            let suffix = browse_core::rand::try_random_hex(8)?;
+            let nonce = browse_core::rand::try_random_hex(32)?;
             let dir = std::env::temp_dir().join(format!("browse-upload-probe-{}-{suffix}", std::process::id()));
-            match create_private_dir(&dir) {
+            match browse_core::files::create_private_dir(&dir) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => return None,
@@ -1366,32 +1368,6 @@ impl Drop for Sentinel {
     }
 }
 
-fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir(dir)
-    }
-}
-
-/// Hex from the system random source (the same getrandom browse-relay uses); None when it isn't available.
-fn random_hex(bytes: usize) -> Option<String> {
-    let mut buffer = vec![0u8; bytes];
-    getrandom::fill(&mut buffer).ok()?;
-    let digits = b"0123456789abcdef";
-    let mut hex = String::with_capacity(bytes * 2);
-    for byte in buffer {
-        hex.push(digits[(byte >> 4) as usize] as char);
-        hex.push(digits[(byte & 0xf) as usize] as char);
-    }
-    Some(hex)
-}
 
 /// Puts files into a file input as in-memory File objects: browse reads them where it runs and sends the bytes.
 async fn set_files_by_copy(page: &Arc<TabPage>, input: &crate::page::Element, files: &[UploadFile]) -> Result<()> {
@@ -1982,7 +1958,7 @@ fn output_schema(name: &str) -> Option<Value> {
             "url": string(),
             "title": string(),
             "navigated": { "type": "boolean" },
-            "urlChanged": { "type": "boolean" },
+            "urlChanged": { "type": "object", "properties": { "from": string() } },
             "from": string(),
             "status": { "type": "integer" },
             "redirects": { "type": "integer" },
@@ -2004,9 +1980,9 @@ fn output_schema(name: &str) -> Option<Value> {
         "eval" => return Some(eval_output_schema()),
         "navigate" => browse_core::output_schema(with(json!({ "tab": tab, "note": string() })), &["tab", "url"]),
         "click" => browse_core::output_schema(with(json!({ "clicked": string() })), &[]),
-        "fill" => browse_core::output_schema(with(json!({ "filled": { "type": "array", "items": { "type": "object" } }, "submitted": { "type": "boolean" } })), &["filled"]),
+        "fill" => browse_core::output_schema(with(json!({ "filled": { "type": "array", "items": { "type": "object" } }, "submitted": { "type": "boolean" } })), &[]),
         "type" => browse_core::output_schema(with(json!({ "target": string(), "typed": { "type": "integer" } })), &[]),
-        "press" => browse_core::output_schema(with(json!({ "pressed": { "type": "array", "items": string() }, "target": string() })), &["pressed"]),
+        "press" => browse_core::output_schema(with(json!({ "pressed": { "type": "array", "items": string() }, "target": string() })), &[]),
         "select" => browse_core::output_schema(with(json!({ "target": string(), "selected": { "type": "array" } })), &["selected"]),
         "hover" => browse_core::output_schema(with(json!({ "hovered": string() })), &[]),
         "drag" => browse_core::output_schema(with(json!({ "from": {}, "to": {}, "html5": { "type": "boolean" } })), &[]),

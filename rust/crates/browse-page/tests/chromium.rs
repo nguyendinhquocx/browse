@@ -341,7 +341,8 @@ async fn covered_elements_fail_fast_and_dialogs_pause() {
         "/c",
         r#"<!doctype html><button id="under" onclick="this.textContent='hit'">Under</button>
 <div id="overlay" style="position:fixed;inset:0;background:rgba(0,0,0,.3)"></div>
-<button id="alert" style="position:fixed;bottom:10px;z-index:2" onclick="document.title = String(confirm('Sure?'))">Ask</button>"#,
+<button id="alert" style="position:fixed;bottom:10px;z-index:2" onclick="document.title = String(confirm('Sure?'))">Ask</button>
+<button id="hover-alert" style="position:fixed;bottom:10px;left:100px;z-index:2" onmouseenter="alert('Hovered')" onclick="this.textContent = 'hit'">Hover</button>"#,
     );
     h.ok("navigate", json!({ "url": url })).await;
     let started = std::time::Instant::now();
@@ -359,10 +360,43 @@ async fn covered_elements_fail_fast_and_dialogs_pause() {
     h.ok("dialog", json!({ "action": "accept" })).await;
     let title = h.ok("eval", json!({ "expression": "document.title" })).await;
     assert_eq!(title, "\"true\"");
+
+    // A dialog the pointer's arrival opens stops the click before the press: the result doesn't claim it clicked.
+    let stopped = h.json("click", json!({ "selector": "#hover-alert" })).await;
+    assert_eq!(stopped["dialog"]["message"], "Hovered", "{stopped}");
+    assert!(stopped.get("clicked").is_none(), "{stopped}");
+    h.ok("dialog", json!({ "action": "accept" })).await;
+    let text = h.ok("eval", json!({ "expression": "document.getElementById('hover-alert').textContent" })).await;
+    assert_eq!(text, "\"Hover\"");
     h.ok("dialog", json!({ "auto": "dismiss" })).await;
     h.ok("click", json!({ "selector": "#alert" })).await;
     let title = h.ok("eval", json!({ "expression": "document.title" })).await;
     assert_eq!(title, "\"false\"");
+}
+
+/// Results that took shapes the output schema once rejected: a same-document URL change, a coordinate click, and a
+/// fill or press that a dialog stopped. The harness checks every result against its tool's output schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_match_their_output_schemas() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/s",
+        r##"<!doctype html><a id="jump" href="#below" style="position:fixed;top:0;left:0;width:40px;height:20px">Jump</a>
+<input id="field" style="position:fixed;top:40px" oninput="alert('typed')"><div id="below" style="height:3000px"></div>"##,
+    );
+    h.ok("navigate", json!({ "url": url })).await;
+    let hashed = h.json("click", json!({ "selector": "#jump" })).await;
+    assert_eq!(hashed["urlChanged"]["from"], url, "{hashed}");
+
+    let at = h.json("click", json!({ "x": 10, "y": 10 })).await;
+    assert!(at.get("clicked").is_none(), "{at}");
+
+    let filled = h.json("fill", json!({ "selector": "#field", "value": "hi" })).await;
+    assert_eq!(filled["dialog"]["message"], "typed", "{filled}");
+    h.ok("dialog", json!({ "action": "accept" })).await;
+    let pressed = h.json("press", json!({ "selector": "#field", "key": "a" })).await;
+    assert_eq!(pressed["dialog"]["message"], "typed", "{pressed}");
+    h.ok("dialog", json!({ "action": "accept" })).await;
 }
 
 /// A dialog browse answers itself doesn't stop the rest of an input action: the keys after the one that opened
@@ -571,12 +605,30 @@ async fn fill_uploads_keys_scroll_and_waits() {
     let fetch = "fetch(location.href).then(() => 'online', () => 'offline')";
     h.ok("emulate", json!({ "offline": true })).await;
     assert_eq!(h.ok("eval", json!({ "expression": fetch })).await, "\"offline\"");
-    let flag = h.state.inner().lock().await.get("browse.network.offline").and_then(|v| v.downcast_ref::<bool>()).copied();
-    assert_eq!(flag, Some(true));
     h.ok("emulate", json!({ "offline": false })).await;
     assert_eq!(h.ok("eval", json!({ "expression": fetch })).await, "\"online\"");
-    let flag = h.state.inner().lock().await.get("browse.network.offline").and_then(|v| v.downcast_ref::<bool>()).copied();
-    assert_eq!(flag, Some(false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actions_scroll_only_when_the_element_is_out_of_view() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/scroll",
+        r#"<!doctype html><div style="height:400px"></div><button id="near" onclick="this.textContent = 'clicked'">Near</button>
+<div id="box" style="height:100px; overflow:auto"><div style="height:500px"></div><button id="inner" onclick="this.textContent = 'clicked'">Inner</button></div>
+<div style="height:3000px"></div>"#,
+    );
+    h.ok("navigate", json!({ "url": url })).await;
+    h.ok("eval", json!({ "expression": "window.scrollTo(0, 300)" })).await;
+    h.ok("click", json!({ "selector": "#near" })).await;
+    h.ok("hover", json!({ "selector": "#near" })).await;
+    let after = h.ok("eval", json!({ "expression": "[scrollY, document.getElementById('near').textContent]" })).await;
+    assert_eq!(after, "[300,\"clicked\"]", "a visible element stays where it is");
+
+    // Clipped by its scroll container, even with the container on screen: still scrolled to.
+    h.ok("click", json!({ "selector": "#inner" })).await;
+    let inner = h.ok("eval", json!({ "expression": "[document.getElementById('box').scrollTop > 0, document.getElementById('inner').textContent]" })).await;
+    assert_eq!(inner, "[true,\"clicked\"]");
 }
 
 /// The session and value of every `Page.setInterceptFileChooserDialog`, in order.

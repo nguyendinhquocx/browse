@@ -209,11 +209,12 @@ impl Shared {
                     .await
                     .map_err(map_cdp_error)?;
                 self.merge_frame_tree(&tree["frameTree"], None, true, None);
+                let wait_for_debugger = self.network_domain.lock().unwrap().capture;
                 let _ = self
                     .cdp
                     .send(
                         "Target.setAutoAttach",
-                        json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+                        json!({ "autoAttach": true, "waitForDebuggerOnStart": wait_for_debugger, "flatten": true }),
                         None,
                     )
                     .await;
@@ -1640,12 +1641,15 @@ impl TabDriver for CdpTabDriver {
         if let Some(text) = text {
             params["promptText"] = json!(text);
         }
-        self.shared
-            .cdp
-            .send("Page.handleJavaScriptDialog", params, scope.as_deref())
-            .await
-            .map_err(map_cdp_error)?;
-        self.shared.state.lock().unwrap().dialog_scope = None;
+        let answered = self.shared.cdp.send("Page.handleJavaScriptDialog", params, scope.as_deref()).await;
+        let no_dialog = matches!(&answered, Err(CdpError::Protocol(message)) if message.contains("No dialog is showing"));
+        if answered.is_ok() || no_dialog {
+            self.shared.state.lock().unwrap().dialog_scope = None;
+        }
+        if no_dialog {
+            return Err(DriverError::NoDialog);
+        }
+        answered.map_err(map_cdp_error)?;
         Ok(())
     }
 
@@ -1903,7 +1907,8 @@ impl TabDriver for CdpTabDriver {
 #[async_trait]
 impl CaptureDriver for CdpTabDriver {
     async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
-        console::start(self.shared.cdp.clone()).await
+        let wait_for_debugger = self.shared.network_domain.lock().unwrap().capture;
+        console::start(self.shared.cdp.clone(), wait_for_debugger).await
     }
 
     async fn network(&self, opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
@@ -2036,5 +2041,30 @@ mod tests {
         // An OOPIF frame id reported on the root session belongs to another session's DOM: ignore it.
         assert_eq!(file_chooser_frame(&st, "child", &None), None);
         assert_eq!(file_chooser_frame(&st, "", &Some("gone".into())), None);
+    }
+
+    /// A CDP connection that answers `Page.handleJavaScriptDialog` as Chrome does with no dialog showing.
+    struct DialogCdp {
+        events: broadcast::Sender<CdpEvent>,
+    }
+
+    #[async_trait]
+    impl Cdp for DialogCdp {
+        async fn send(&self, method: &str, _: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            match method {
+                "Page.handleJavaScriptDialog" => Err(CdpError::Protocol("No dialog is showing".into())),
+                _ => Ok(json!({})),
+            }
+        }
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn answering_with_no_dialog_showing_says_so() {
+        let cdp = Arc::new(DialogCdp { events: broadcast::channel(16).0 });
+        let driver = CdpTabDriver::new(cdp);
+        assert!(matches!(driver.answer_dialog(true, None).await, Err(DriverError::NoDialog)));
     }
 }
