@@ -14,6 +14,9 @@ export const extensionCapabilityTabRelease = "tab-release"
 export const extensionCapabilityTabWindows = "tab-windows"
 /** The extension can hold a tab past its own idle cleanup (`tabs.keepOpen`, `keepOpen` on `tabs.create`). */
 export const extensionCapabilityKeepOpen = "keep-open"
+/** [browse-macro] The extension stores and replays macros (`macros.save/list/get/delete/status`, `macros.run`).
+ * Rust must grow `CAPABILITY_MACROS` and a `PROTOCOL_PARITY` entry when the relay's `macros` tool lands (T3). */
+export const extensionCapabilityMacros = "macros"
 
 export const unpackedExtensionId = "afeafocngkodbmaipcngoamamfmekgfo"
 export const unpackedReloadAdvice = "Reload browse on your browser's extensions page (↻)."
@@ -74,6 +77,14 @@ const commandMethods = [
   "relay.settings",
   "settings.get",
   "settings.set",
+  // [browse-macro] The relay's macros tool (T3) drives the extension's macro store through these. `macros.run`
+  // reports replay progress inside the extension today; the real state machine is Task 4.
+  "macros.save",
+  "macros.list",
+  "macros.get",
+  "macros.delete",
+  "macros.status",
+  "macros.run",
 ] as const
 
 export type ExtensionCommand = {
@@ -97,6 +108,117 @@ export function parseExtensionCommand(input: string | unknown): ExtensionCommand
 
 export function isJsonObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+// [browse-macro] Macro record & replay (SPEC-2026-12-02). Placeholder shapes: these fix the contract the store
+// persists and the RPC methods carry, so T2's Rust mapping can be checked against something. Per-kind validation
+// (selector candidate types, checked, redacted, frame provenance) is Task 1b, gated on the approved mapping.
+
+/** Bumped when a MacroStep field changes meaning; macros stored under an older version are refused. */
+export const macroSchemaVersion = 1
+
+/** A stable way to find the element again at replay. Snapshot refs are resolved to these at record time. */
+export type MacroSelector = { readonly type: "css" | "text" | "role"; readonly value: string }
+
+// Arrays are mutable (not `readonly`) so a macro is structurally a JsonObject and can be an RPC result as it is.
+export type MacroStep =
+  | { readonly kind: "click"; readonly selectorCandidates: MacroSelector[]; readonly frame: "main" }
+  | {
+      readonly kind: "fill"
+      readonly selectorCandidates: MacroSelector[]
+      readonly value: string
+      readonly redacted?: boolean
+      readonly frame: "main"
+    }
+  | { readonly kind: "check"; readonly selectorCandidates: MacroSelector[]; readonly checked: boolean; readonly frame: "main" }
+  | { readonly kind: "select"; readonly selectorCandidates: MacroSelector[]; readonly value: string; readonly frame: "main" }
+  | { readonly kind: "press"; readonly key: string; readonly frame: "main" }
+  // `waitKind` stands in for the spec's wait `{kind: url|selector}`, which would collide with the step's own
+  // discriminator; Task 2's mapping confirms the final field name.
+  | { readonly kind: "wait"; readonly waitKind: "url" | "selector"; readonly value: string; readonly timeoutMs?: number; readonly frame: "main" }
+  | { readonly kind: "navigation"; readonly mode: "goto" | "assert"; readonly url: string; readonly frame: "main" }
+  // A recorded action replay can't represent (an iframe step, an eval with side effects): the macro keeps the
+  // step marked and carries `incomplete` so replay fails loudly instead of skipping it silently.
+  | { readonly kind: "unsupported"; readonly reason: string; readonly frame: "main" }
+
+const macroStepKinds = ["click", "fill", "check", "select", "press", "wait", "navigation", "unsupported"] as const
+
+export type MacroRecord = {
+  readonly schemaVersion: typeof macroSchemaVersion
+  readonly id: string
+  readonly name: string
+  readonly createdAt: number
+  readonly startUrl: string
+  readonly steps: MacroStep[]
+  readonly incomplete?: { readonly reasons: string[] }
+}
+
+/** Shape-only check (T1b deepens it per kind): the envelope is right, every step has a known kind. */
+export function macroFromJson(value: unknown): MacroRecord {
+  if (!isJsonObject(value)) throw new Error("Invalid macro: not an object")
+  if (value.schemaVersion !== macroSchemaVersion)
+    throw new Error(`Invalid macro: schemaVersion must be ${macroSchemaVersion}`)
+  if (typeof value.id !== "string" || !value.id) throw new Error("Invalid macro: id")
+  if (typeof value.name !== "string") throw new Error("Invalid macro: name")
+  if (typeof value.createdAt !== "number") throw new Error("Invalid macro: createdAt")
+  if (typeof value.startUrl !== "string") throw new Error("Invalid macro: startUrl")
+  if (
+    !Array.isArray(value.steps) ||
+    value.steps.some(
+      (step) => !isJsonObject(step) || typeof step.kind !== "string" || !(macroStepKinds as readonly string[]).includes(step.kind),
+    )
+  )
+    throw new Error("Invalid macro: steps")
+  let incomplete: MacroRecord["incomplete"]
+  if (value.incomplete !== undefined) {
+    if (
+      !isJsonObject(value.incomplete) ||
+      !Array.isArray(value.incomplete.reasons) ||
+      value.incomplete.reasons.some((reason) => typeof reason !== "string")
+    )
+      throw new Error("Invalid macro: incomplete")
+    incomplete = { reasons: value.incomplete.reasons as unknown as string[] }
+  }
+  return {
+    schemaVersion: macroSchemaVersion,
+    id: value.id,
+    name: value.name,
+    createdAt: value.createdAt,
+    startUrl: value.startUrl,
+    steps: value.steps as unknown as MacroStep[],
+    ...(incomplete ? { incomplete } : {}),
+  }
+}
+
+/** What a record session is doing right now, as the relay reports it (`macros.status`). `unknown` is what the
+ * extension answers on its own while the relay's record session state is not wired yet (T3). */
+export type MacroRecordStatus = {
+  readonly state: "active" | "lost" | "unknown"
+  readonly relayInstanceId?: string
+  readonly sessionId?: string
+  readonly stepCount: number
+}
+
+export function macroRecordStatusFromJson(value: unknown): MacroRecordStatus | undefined {
+  if (!isJsonObject(value)) return undefined
+  const state = value.state
+  if (typeof value.stepCount !== "number" || (state !== "active" && state !== "lost" && state !== "unknown"))
+    return undefined
+  return {
+    state,
+    stepCount: value.stepCount,
+    ...(typeof value.relayInstanceId === "string" ? { relayInstanceId: value.relayInstanceId } : {}),
+    ...(typeof value.sessionId === "string" ? { sessionId: value.sessionId } : {}),
+  }
+}
+
+/** Replay lifecycle the extension reports internally (`macros.run`); the run state machine itself is Task 4. */
+export type MacroRunAction = "start" | "progress" | "stop"
+
+export function macroRunActionFromJson(params: JsonObject | undefined): MacroRunAction {
+  const action = params?.action
+  if (action === "start" || action === "progress" || action === "stop") return action
+  throw new Error("Invalid macros.run action (start, progress or stop)")
 }
 
 export function pageStatusFromJson(value: unknown): PageStatus | undefined {

@@ -1,0 +1,231 @@
+import { afterAll, describe, expect, test } from "bun:test"
+import { installChrome } from "./chrome-stub"
+import {
+  extensionCapabilityMacros,
+  macroFromJson,
+  macroRecordStatusFromJson,
+  macroRunActionFromJson,
+  macroSchemaVersion,
+  parseExtensionCommand,
+} from "../src/agent-relay/protocol"
+import { MacroStore } from "../src/background/macro-store"
+
+// Task 1a (SPEC-2026-12-02): the macro store's CRUD, caps and mutation queue, and the new RPC methods' parse
+// skeletons. Storage is the shared chrome-stub's in-memory chrome.storage.local; a test-local patch makes set()
+// fail like Chrome's quota does.
+
+const stub = installChrome()
+
+let next = 0
+/** A valid macro, unique per call, with one click step (placeholder shape: per-kind fields are T1b). */
+const macro = (overrides: Record<string, unknown> = {}) => ({
+  schemaVersion: macroSchemaVersion,
+  id: `macro-${++next}`,
+  name: `Macro ${next}`,
+  createdAt: 1_700_000_000_000 + next,
+  startUrl: "https://example.com/",
+  steps: [{ kind: "click", selectorCandidates: [{ type: "css", value: "#submit" }], frame: "main" }],
+  ...overrides,
+})
+
+/** chrome.storage.local.set with an in-flight count, so tests can see the mutation queue serialize writes. */
+let inFlight = 0
+let maxInFlight = 0
+let failNextSet: Error | undefined
+const local = stub.chrome.storage.local as Record<string, unknown>
+const realSet = local.set as (items: Record<string, unknown>) => Promise<void>
+local.set = async (items: Record<string, unknown>) => {
+  if (failNextSet) {
+    const error = failNextSet
+    failNextSet = undefined
+    throw error
+  }
+  inFlight++
+  maxInFlight = Math.max(maxInFlight, inFlight)
+  try {
+    await realSet(items)
+  } finally {
+    inFlight--
+  }
+}
+afterAll(() => {
+  local.set = realSet
+})
+
+const reset = async () => {
+  await stub.chrome.storage.local.remove(["macroStore", "macroRecordStatus"])
+}
+
+describe("macro store CRUD", () => {
+  test("save, list, get round-trip a macro with its incomplete flag", async () => {
+    await reset()
+    const saved = await MacroStore.save(
+      macro({ incomplete: { reasons: ["eval may have side effects"] } }),
+    )
+    expect(await MacroStore.get(saved.id)).toEqual(saved)
+    expect((await MacroStore.list()).map((entry) => entry.id)).toEqual([saved.id])
+    expect((await MacroStore.get(saved.id))?.incomplete).toEqual({ reasons: ["eval may have side effects"] })
+  })
+
+  test("list is newest first, ties broken by id", async () => {
+    await reset()
+    const older = macro({ createdAt: 1_000 })
+    const newer = macro({ createdAt: 2_000 })
+    const tieA = macro({ createdAt: 1_500, id: "aaa" })
+    const tieB = macro({ createdAt: 1_500, id: "bbb" })
+    await MacroStore.save(newer)
+    await MacroStore.save(older)
+    await MacroStore.save(tieB)
+    await MacroStore.save(tieA)
+    expect((await MacroStore.list()).map((entry) => entry.id)).toEqual([newer.id, tieA.id, tieB.id, older.id])
+  })
+
+  test("saving the same id replaces the macro instead of duplicating it", async () => {
+    await reset()
+    const first = await MacroStore.save(macro())
+    const updated = await MacroStore.save({ ...first, name: "Renamed" })
+    expect(updated.name).toBe("Renamed")
+    expect((await MacroStore.list()).length).toBe(1)
+    expect((await MacroStore.get(first.id))?.name).toBe("Renamed")
+  })
+
+  test("delete removes the macro; deleting or getting a missing one fails plainly", async () => {
+    await reset()
+    const saved = await MacroStore.save(macro())
+    await MacroStore.remove(saved.id)
+    expect(await MacroStore.get(saved.id)).toBeUndefined()
+    expect((await MacroStore.list()).length).toBe(0)
+    expect(MacroStore.remove(saved.id)).rejects.toThrow(`Macro not found: ${saved.id}`)
+    expect(MacroStore.get("nope")).resolves.toBeUndefined()
+  })
+
+  test("a malformed macro is refused with the reason", async () => {
+    await reset()
+    expect(MacroStore.save({ ...macro(), schemaVersion: 99 })).rejects.toThrow("schemaVersion")
+    expect(MacroStore.save({ ...macro(), steps: [{ kind: "teleport" }] })).rejects.toThrow("steps")
+    expect(MacroStore.save({ ...macro(), id: "" })).rejects.toThrow("id")
+    expect(MacroStore.save(macro({ incomplete: { reasons: [42] } }))).rejects.toThrow("incomplete")
+  })
+})
+
+describe("macro store caps", () => {
+  test("the 101st macro is refused; deleting one makes room again", async () => {
+    await reset()
+    for (let i = 0; i < 100; i++) await MacroStore.save(macro())
+    expect((await MacroStore.list()).length).toBe(100)
+    const extra = macro()
+    expect(MacroStore.save(extra)).rejects.toThrow("Macro store is full (100 macros)")
+    expect(await MacroStore.get(extra.id)).toBeUndefined()
+    const oldest = (await MacroStore.list()).at(-1)!
+    await MacroStore.remove(oldest.id)
+    await MacroStore.save(extra)
+    expect((await MacroStore.list()).length).toBe(100)
+    expect(await MacroStore.get(extra.id)).toBeDefined()
+  })
+
+  test("a macro pushing the store over 1 MB is refused and the store keeps its old contents", async () => {
+    await reset()
+    const kept = await MacroStore.save(macro())
+    const huge = macro({ steps: [{ kind: "fill", selectorCandidates: [{ type: "css", value: "#f" }], value: "x".repeat(1_100_000), frame: "main" }] })
+    expect(MacroStore.save(huge)).rejects.toThrow("1 MB budget")
+    expect((await MacroStore.list()).map((entry) => entry.id)).toEqual([kept.id])
+  })
+
+  test("a failing storage write names itself and leaves the previous store readable", async () => {
+    await reset()
+    const kept = await MacroStore.save(macro())
+    failNextSet = new Error("QUOTA_BYTES quota exceeded")
+    expect(MacroStore.save(macro())).rejects.toThrow("Failed to write the macro store: QUOTA_BYTES quota exceeded")
+    expect((await MacroStore.list()).map((entry) => entry.id)).toEqual([kept.id])
+  })
+})
+
+describe("mutation queue", () => {
+  test("concurrent saves all land, one write at a time", async () => {
+    await reset()
+    maxInFlight = 0
+    const saved = await Promise.all([MacroStore.save(macro()), MacroStore.save(macro()), MacroStore.save(macro()), MacroStore.save(macro()), MacroStore.save(macro())])
+    expect(maxInFlight).toBe(1)
+    expect((await MacroStore.list()).map((entry) => entry.id).sort()).toEqual(saved.map((entry) => entry.id).sort())
+  })
+
+  test("a concurrent save and delete both apply, in queue order, ending consistent", async () => {
+    await reset()
+    const doomed = await MacroStore.save(macro())
+    maxInFlight = 0
+    // Fired together: the delete must not read the store before the save has written, and both must land.
+    await Promise.all([MacroStore.save(macro()), MacroStore.remove(doomed.id)])
+    expect(maxInFlight).toBe(1)
+    const left = await MacroStore.list()
+    expect(left.length).toBe(1)
+    expect(left.some((entry) => entry.id === doomed.id)).toBe(false)
+  })
+})
+
+describe("macros.* parse skeleton", () => {
+  test("the new methods parse as extension commands", () => {
+    const newMethods = ["macros.save", "macros.list", "macros.get", "macros.delete", "macros.status", "macros.run"] as const
+    for (const method of newMethods) {
+      expect(parseExtensionCommand({ id: 1, method, params: {} }).method).toBe(method)
+    }
+    expect(parseExtensionCommand({ id: 2, method: "settings.get" }).method).toBe("settings.get")
+    const unknownMethod: unknown = { id: 3, method: "macros.nope" }
+    expect(() => parseExtensionCommand(unknownMethod)).toThrow("Invalid extension command")
+  })
+
+  test("macroFromJson accepts the placeholder shape and rejects broken envelopes", () => {
+    const record = macroFromJson(macro())
+    expect(record.id).toBe(`macro-${next}`)
+    expect(record.steps[0]).toEqual({ kind: "click", selectorCandidates: [{ type: "css", value: "#submit" }], frame: "main" })
+    expect(macroFromJson(macro({ steps: [] })).steps).toEqual([])
+    expect(() => macroFromJson("macro")).toThrow("not an object")
+    expect(() => macroFromJson(macro({ steps: "three" }))).toThrow("steps")
+    expect(() => macroFromJson(macro({ steps: [{ selectorCandidates: [] }] }))).toThrow("steps")
+    expect(() => macroFromJson(macro({ schemaVersion: 2 }))).toThrow("schemaVersion must be 1")
+  })
+
+  test("macros.run actions parse; anything else is refused", () => {
+    expect(macroRunActionFromJson({ action: "start" })).toBe("start")
+    expect(macroRunActionFromJson({ action: "progress" })).toBe("progress")
+    expect(macroRunActionFromJson({ action: "stop" })).toBe("stop")
+    expect(() => macroRunActionFromJson({ action: "rewind" })).toThrow("Invalid macros.run action")
+    expect(() => macroRunActionFromJson(undefined)).toThrow("Invalid macros.run action")
+  })
+
+  test("the handshake advertises the macros capability", () => {
+    expect(extensionCapabilityMacros).toBe("macros")
+  })
+})
+
+describe("record status (macros.status skeleton)", () => {
+  test("before any status arrives, the extension answers unknown and empty", async () => {
+    await reset()
+    expect(await MacroStore.readRecordStatus()).toEqual({ state: "unknown", stepCount: 0 })
+  })
+
+  test("a reported status is remembered and parsed back", async () => {
+    await reset()
+    const status = macroRecordStatusFromJson({ relayInstanceId: "relay-1", sessionId: "ses-1", state: "active", stepCount: 7 })
+    if (!status) throw new Error("the sample status did not parse")
+    await MacroStore.noteRecordStatus(status)
+    expect(await MacroStore.readRecordStatus()).toEqual(status)
+    expect(macroRecordStatusFromJson({ state: "lost", stepCount: 0 })).toEqual({ state: "lost", stepCount: 0 })
+    expect(macroRecordStatusFromJson({ state: "active", stepCount: 0, relayInstanceId: "r", sessionId: "s" })).toEqual({
+      state: "active",
+      stepCount: 0,
+      relayInstanceId: "r",
+      sessionId: "s",
+    })
+    expect(macroRecordStatusFromJson({ state: "busy", stepCount: 0 })).toBeUndefined()
+    expect(macroRecordStatusFromJson({ state: "active" })).toBeUndefined()
+    expect(macroRecordStatusFromJson("active")).toBeUndefined()
+  })
+
+  test("the reconnect comparison: same relay instance and session is active, anything else is lost", async () => {
+    const expected = { state: "active" as const, relayInstanceId: "relay-1", sessionId: "ses-1", stepCount: 3 }
+    expect(MacroStore.recordState(expected, { state: "active", relayInstanceId: "relay-1", sessionId: "ses-1", stepCount: 9 })).toBe("active")
+    expect(MacroStore.recordState(expected, { state: "active", relayInstanceId: "relay-2", sessionId: "ses-1", stepCount: 0 })).toBe("lost")
+    expect(MacroStore.recordState(expected, { state: "lost", stepCount: 0 })).toBe("lost")
+    expect(MacroStore.recordState({ state: "unknown", stepCount: 0 }, { state: "active", relayInstanceId: "relay-1", sessionId: "ses-1", stepCount: 1 })).toBe("unknown")
+  })
+})

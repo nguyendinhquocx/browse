@@ -1,5 +1,7 @@
 import {
   isJsonObject,
+  macroFromJson,
+  macroRunActionFromJson,
   pageStatusFromJson,
   parseExtensionCommand,
   type ExtensionCommand,
@@ -7,6 +9,7 @@ import {
   type PageStatus,
 } from "../../agent-relay/protocol"
 import { MUTE_TABS_KEY, muteTabs, type AgentRelayUpdate, type RelayAutoUpdate, type RelayOverrides } from "../../shared/protocol"
+import { MacroStore } from "../macro-store"
 import { AgentGroups } from "./groups"
 import { AgentWindow } from "./window"
 import { DebuggerHub } from "../debugger-hub"
@@ -24,6 +27,7 @@ import {
   sessionName,
   sleep,
   SLOW_CDP,
+  string,
   text,
   TIMED_OUT,
   withTimeout,
@@ -325,6 +329,31 @@ export function createRelayCommands(deps: {
         return UserSettings.read()
       case "settings.set":
         return UserSettings.write(isJsonObject(params?.values) ? params.values : undefined)
+      // [browse-macro] The relay's macros tool (T3) reads and writes the extension's macro store. Validation is
+      // placeholder-level until T1b; a refused macro fails this one command with its reason.
+      case "macros.save": {
+        const macro = await MacroStore.save(params?.macro)
+        return { id: macro.id }
+      }
+      case "macros.list":
+        return { macros: await MacroStore.list() }
+      case "macros.get": {
+        const id = string(params, "id")
+        const macro = await MacroStore.get(id)
+        if (!macro) throw new Error(`Macro not found: ${id}`)
+        return { macro }
+      }
+      case "macros.delete":
+        await MacroStore.remove(string(params, "id"))
+        return {}
+      case "macros.status":
+        // The extension's own answer until the relay reports its record session here (T3): unknown and empty. A
+        // status that does carry an identity is remembered, so the reconnect comparison has something to check.
+        // The relay's live answer is validated with macroRecordStatusFromJson before it is trusted.
+        return await MacroStore.readRecordStatus()
+      case "macros.run":
+        // Replay progress routing placeholder; the run state machine (and what start/progress/stop carry) is T4.
+        return { accepted: macroRunActionFromJson(params) }
       case "update.notice": {
         const summary = typeof params?.summary === "string" ? params.summary.slice(0, 200) : undefined
         const command = typeof params?.command === "string" ? params.command.slice(0, 1000) : undefined
