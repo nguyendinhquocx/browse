@@ -72,7 +72,7 @@ impl Tool for Fake {
             // Without a tab, navigate opens tab 7.
             "navigate" => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": args["url"], "title": "T", "status": 200, "navigated": true }).to_string()),
             // Echo the upload args so a test can see what setInputFiles hands the tool.
-            "upload" | "pdf" => ToolOutput::text(args.to_string()),
+            "upload" | "pdf" | "macros" => ToolOutput::text(args.to_string()),
             "cut" => ToolOutput { structured_content: Some(json!({ "value": null, "truncated": "the result is 300002 characters" })), ..ToolOutput::text("\"xxxx\n… [truncated: the result is 300002 characters]") },
             "handoff" => {
                 tokio::time::sleep(Duration::from_millis(args["ms"].as_u64().unwrap_or(0))).await;
@@ -94,7 +94,7 @@ fn front_context() -> (ToolContext, Arc<Front>) {
 }
 
 fn execute() -> Arc<dyn Tool> {
-    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut", "pdf"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
+    let fakes: Vec<Arc<dyn Tool>> = ["echo", "fail", "picture", "navigate", "handoff", "upload", "cut", "pdf", "macros"].into_iter().map(|n| Arc::new(Fake(n)) as Arc<dyn Tool>).collect();
     crate::tools(&fakes).remove(0)
 }
 
@@ -114,6 +114,14 @@ async fn err(code: &str) -> String {
     let (text, output) = run_in(&context(), json!({ "code": code })).await;
     assert!(output.is_error, "{code} should fail: {text}");
     text
+}
+
+#[tokio::test]
+async fn browse_macros_is_tabless_even_after_a_default_page_exists() {
+    let code = "await page.goto('https://example.com'); return await browse.macros({ action: 'save', startUrl: 'https://example.com', steps: [] })";
+    let output = ok(code).await;
+    assert!(output.contains(r#"{"action":"save","startUrl":"https://example.com","steps":[]}"#), "macro args pass through unchanged: {output}");
+    assert!(!output.contains(r#""tab":7"#), "the default page's tab is not injected into tabless macros: {output}");
 }
 
 #[tokio::test]

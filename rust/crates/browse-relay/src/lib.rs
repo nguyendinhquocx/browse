@@ -15,7 +15,6 @@ pub mod port;
 pub mod protocol;
 // [browse-macro] Record-session state and Tool wrapper used by the shared Arc assembly seam.
 pub mod macros;
-pub mod recording_spike;
 pub mod registry;
 pub mod secrets;
 pub mod settings;

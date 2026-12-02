@@ -56,7 +56,7 @@ impl MacroStep {
         match self {
             Self::Click { selector_candidates, frame } | Self::Fill { selector_candidates, frame, .. } | Self::Check { selector_candidates, frame, .. } | Self::Select { selector_candidates, frame, .. } => main(frame) && !selector_candidates.is_empty(),
             Self::Press { frame, .. } | Self::Navigation { frame, .. } => main(frame),
-            Self::Wait { condition, frame, .. } => main(frame) && matches!(condition.as_str(), "url" | "selector"),
+            Self::Wait { condition, value, timeout_ms, frame } => main(frame) && matches!(condition.as_str(), "url" | "selector") && !value.is_empty() && *timeout_ms > 0,
         }
     }
     pub fn to_json(&self) -> Value {
@@ -105,12 +105,21 @@ impl MacroStep {
             }
             Some("check") => { allowed(&["kind", "selectorCandidates", "checked", "frame"])?; Self::Check { selector_candidates: candidates()?, checked: value["checked"].as_bool().ok_or("checked must be a boolean")?, frame } },
             Some("select") => { allowed(&["kind", "selectorCandidates", "value", "frame"])?; Self::Select { selector_candidates: candidates()?, value: string("value")?, frame } },
-            Some("press") => { allowed(&["kind", "key", "frame"])?; Self::Press { key: string("key")?, frame } },
+            Some("press") => {
+                allowed(&["kind", "key", "frame"])?;
+                let key = string("key")?;
+                if key.trim().is_empty() { return Err("key must not be empty".into()); }
+                Self::Press { key, frame }
+            },
             Some("wait") => {
                 allowed(&["kind", "condition", "value", "timeoutMs", "frame"])?;
                 let condition = string("condition")?;
                 if !matches!(condition.as_str(), "url" | "selector") { return Err("wait condition must be url or selector".into()); }
-                Self::Wait { condition, value: string("value")?, timeout_ms: value["timeoutMs"].as_u64().ok_or("timeoutMs must be a non-negative integer")?, frame }
+                let wait_value = string("value")?;
+                if wait_value.is_empty() { return Err("wait value must not be empty".into()); }
+                let timeout_ms = value["timeoutMs"].as_u64().ok_or("timeoutMs must be a non-negative integer")?;
+                if timeout_ms == 0 { return Err("timeoutMs must be greater than zero".into()); }
+                Self::Wait { condition, value: wait_value, timeout_ms, frame }
             }
             Some("navigation") => {
                 allowed(&["kind", "mode", "url", "frame"])?;
@@ -249,8 +258,10 @@ enum Class { Captured, Incomplete, Observational }
 fn classify(name: &str) -> Class {
     match name {
         "navigate" | "click" | "fill" | "press" | "select" | "wait_for" => Class::Captured,
-        "type" | "hover" | "scroll" | "drag" | "eval" | "upload" | "dialog" | "emulate" | "webmcp" => Class::Incomplete,
-        _ => Class::Observational,
+        "type" | "hover" | "scroll" | "drag" | "eval" | "upload" | "dialog" | "emulate" | "webmcp" | "handoff" | "demonstrate" | "recording" => Class::Incomplete,
+        "snapshot" | "ariaSnapshot" | "aria_snapshot" | "screenshot" | "screenshot_diff" | "network" | "console" | "tabs" | "status" | "settings" | "pdf" | "macros" | "execute" => Class::Observational,
+        // An unknown tool can mutate the page, so fail closed rather than silently omitting its effect.
+        _ => Class::Incomplete,
     }
 }
 fn incomplete_reason(name: &str) -> String {
@@ -264,7 +275,10 @@ fn incomplete_reason(name: &str) -> String {
         "dialog" => "dialog handling depends on live page state and is not replayable".into(),
         "emulate" => "emulate changes device state and is not replayable".into(),
         "webmcp" => "webmcp invokes page-side tools and is not replayable".into(),
-        other => format!("{other} has side effects the macro schema can't represent"),
+        "handoff" => "handoff lets the user change page state; its action is not captured by this recording session".into(),
+        "demonstrate" => "demonstrate is a separate recording source; save its returned steps explicitly".into(),
+        "recording" => "recording captures media state but has no replayable macro step".into(),
+        other => format!("unknown tool {other} may change page state and has no macro mapping"),
     }
 }
 
@@ -332,7 +346,7 @@ fn map_action(name: &str, args: &Value, output: Option<&Value>) -> Mapped {
         }
         "press" => {
             let key = match &args["key"] { Value::String(key) => vec![key.clone()], Value::Array(keys) if !keys.is_empty() => keys.iter().filter_map(Value::as_str).map(str::to_string).collect(), _ => return incomplete("press needs a string or non-empty list of keys".into()) };
-            let count = args["count"].as_u64().unwrap_or(1).clamp(1,64) as usize;
+            let count = args["count"].as_u64().unwrap_or(1).clamp(1,100) as usize;
             Mapped::Steps(key.into_iter().cycle().take(count * match &args["key"] { Value::Array(keys) => keys.len(), _ => 1 }).map(|key| MacroStep::Press { key, frame:MAIN.into() }).collect())
         }
         "select" => {
@@ -343,7 +357,8 @@ fn map_action(name: &str, args: &Value, output: Option<&Value>) -> Mapped {
             let unsupported = ["text", "textGone", "urlRegex", "state", "load", "ms"].iter().any(|key| !args[*key].is_null());
             if unsupported { return incomplete("wait_for condition can't be replayed by the macro schema".into()); }
             let timeout_ms = args["timeout"].as_u64().unwrap_or(10_000);
-            if let Some(url) = args["url"].as_str() { return Mapped::Steps(vec![MacroStep::Wait { condition:"url".into(), value:url.into(), timeout_ms, frame:MAIN.into() }]); }
+            if timeout_ms == 0 { return incomplete("wait_for timeout must be greater than zero".into()); }
+            if let Some(url) = args["url"].as_str().filter(|url| !url.is_empty()) { return Mapped::Steps(vec![MacroStep::Wait { condition:"url".into(), value:url.into(), timeout_ms, frame:MAIN.into() }]); }
             match css(args) { Ok(candidates) => Mapped::Steps(vec![MacroStep::Wait { condition:"selector".into(), value:candidates[0].value.clone(), timeout_ms, frame:MAIN.into() }]), Err(e) => incomplete(format!("wait_for {e}")) }
         }
         _ => incomplete(format!("{name} has no macro mapping")),
@@ -422,6 +437,17 @@ mod tests {
         assert_eq!(steps(map_action("fill", &json!({"selector":"#ok","checked":false}), None))[0].kind(), "check");
         assert_eq!(steps(map_action("fill", &json!({"fields":[{"selector":"#a","value":"a"}]}), None))[0].kind(), "fill");
         assert!(reason(map_action("fill", &json!({"fields":[{"selector":"#a","value":"a"},{"selector":"#b","value":"b"}]}), None)).contains("fields"));
+    }
+    #[test] fn classification_is_closed_and_only_known_observational_tools_pass_through() {
+        assert_eq!(classify("click"), Class::Captured);
+        assert_eq!(classify("snapshot"), Class::Observational);
+        assert_eq!(classify("unknown_mutator"), Class::Incomplete);
+        assert_eq!(classify("demonstrate"), Class::Incomplete);
+    }
+    #[test] fn press_key_lists_expand_in_order_and_count_repeats() {
+        let pressed = steps(map_action("press", &json!({"key":["Control+A","Delete"],"count":2}), None));
+        let keys: Vec<&str> = pressed.iter().map(|step| match step { MacroStep::Press { key, .. } => key.as_str(), _ => "" }).collect();
+        assert_eq!(keys, ["Control+A", "Delete", "Control+A", "Delete"]);
     }
     #[test] fn type_multi_select_and_side_effects_fail_closed() {
         assert!(incomplete_reason("type").contains("appends"));

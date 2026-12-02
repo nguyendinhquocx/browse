@@ -90,7 +90,8 @@
 
   // browse.<tool>() acts in `page`'s tab unless the call names one; browse.navigate() without a tab opens one for
   // `page` like page.goto().
-  const tabless = new Set(["tabs", "status", "settings"])
+  // [browse-macro] Management commands must keep their original object arguments, not inherit page's default tab.
+  const tabless = new Set(["tabs", "status", "settings", "macros"])
   const browse = {}
   for (const name of config.tools) {
     browse[name] = async (args) => {

@@ -528,8 +528,8 @@ async fn the_client_name_decides_tools_and_instructions() {
         }
     };
     let names = |tools: Value| tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    // This registry has no execute tool; the execute surface keeps status and tabs.
-    assert_eq!(names(get("/tools", "claude-code").await), ["status", "tabs"]);
+    // This registry has no execute tool; the execute surface keeps status, tabs and the macro control tool.
+    assert_eq!(names(get("/tools", "claude-code").await), ["status", "tabs", "macros"]);
     assert!(names(get("/tools", "opencode").await).contains(&"handoff".to_string()));
     let plain = get("/instructions", "opencode").await;
     assert!(plain["instructions"].as_str().unwrap().contains("Pass that `tab` to every other tool"), "{plain}");
@@ -2510,15 +2510,17 @@ async fn wildcard_allowlist_blanks_document_from_private_ip_on_network_response(
     assert!(relay.st().tabs[&tab].warnings.iter().any(|w| w.contains("private address 127.0.0.1")));
 }
 
-/// [browse-macro][SPIKE] T2 recon (SPEC-2026-12-02-browse-macro): the RecordingTool wrapper captures each
-/// successful semantic action exactly once per lane, and never for a failed action.
-mod spike {
+/// [browse-macro] T3 (SPEC-2026-12-02-browse-macro): the RecordingTool wrapper feeds a real record session. The
+/// T2 spike tests are promoted to regression tests here — every lane (relay HTTP / MCP plain, QuickJS execute)
+/// captures a successful action exactly once, failed actions never append, and non-mappable side effects mark the
+/// record incomplete instead of being dropped.
+mod macro_record {
     use super::*;
 
     use async_trait::async_trait;
     use browse_core::{Tool, ToolCallRequest, ToolOutput, ToolSpec};
 
-    use crate::recording_spike::{CaptureLog, RecordingTool};
+    use crate::macros::{MacroStep, RecordStore, RecordingTool};
 
     /// A stand-in page tool: succeeds, or fails when `fail`, the way a real action can.
     struct FakeAction {
@@ -2539,14 +2541,28 @@ mod spike {
             if args["returnError"].as_bool() == Some(true) {
                 return Ok(ToolOutput::error("fake tool-level error"));
             }
+            if self.name == "click" {
+                if let Some(url) = args["navigateTo"].as_str() {
+                    return Ok(ToolOutput::text(json!({"navigated":true,"url":url}).to_string()));
+                }
+            }
             Ok(ToolOutput::text("ok"))
         }
     }
 
-    /// A harness whose tool set is the spike's wrapped fakes, assembled the way browse/src/relay.rs::local_tools
-    /// does: wrap the action tools once, then build the actual QuickJS execute tool from those same Arcs.
-    async fn spike_harness() -> (Harness, CaptureLog, mpsc::UnboundedSender<Value>) {
-        let log = CaptureLog::default();
+    /// The record session's buffered step kinds, in order.
+    fn step_kinds(store: &Arc<RecordStore>) -> Vec<&'static str> {
+        store.current().map(|s| s.snapshot_steps().iter().map(|step| step.kind()).collect()).unwrap_or_default()
+    }
+
+    fn incomplete_reasons(store: &Arc<RecordStore>) -> Vec<String> {
+        store.current().map(|s| s.snapshot_incomplete()).unwrap_or_default()
+    }
+
+    /// A harness whose tool set is wrapped fakes, assembled the way browse/src/relay.rs::local_tools does: wrap
+    /// the action tools once, then build the actual QuickJS execute tool from those same Arcs.
+    async fn macro_harness() -> (Harness, Arc<RecordStore>, mpsc::UnboundedSender<Value>) {
+        let store = RecordStore::new();
         let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-spike-{}", browse_core::rand::random_hex(6))));
         let actions: Vec<Arc<dyn Tool>> = vec![
             Arc::new(FakeAction { name: "navigate", fail: false }),
@@ -2554,35 +2570,38 @@ mod spike {
             Arc::new(FakeAction { name: "fill", fail: true }),
             Arc::new(FakeAction { name: "eval", fail: false }),
         ];
-        let wrapped = RecordingTool::wrap_all(actions, &log);
+        let wrapped = RecordingTool::wrap_all(actions, &store);
         let execute = browse_script::tools(&wrapped);
         let mut tools = wrapped;
         tools.extend(execute);
         let options = ServeOptions { port: Some(0), paths: paths.clone(), version: "0.0.0-test".into(), ..ServeOptions::default() };
         let handle = start(options, tools).await.unwrap();
-        let profile = format!("profile-spike-{}", browse_core::rand::random_hex(4));
+        let profile = format!("profile-macro-{}", browse_core::rand::random_hex(4));
         let socket = pair_with_token(handle.port(), &paths, &profile).await;
         let (_seen, events) = fake_extension(socket, 710);
         events.send(json!({ "method": "ready" })).unwrap();
         let relay = handle.relay.clone();
-        eventually("the spike fake browser to connect", || relay.st().connected()).await;
-        ((Harness { handle, paths }), log, events)
+        eventually("the macro fake browser to connect", || relay.st().connected()).await;
+        let browser_id = relay.st().default_link().unwrap().id.clone();
+        store.begin("test-relay-instance", &browser_id, "https://example.com/");
+        ((Harness { handle, paths }), store, events)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spike_a_plain_action_is_captured_exactly_once() {
-        let (h, log, _events) = spike_harness().await;
+    async fn a_plain_action_is_captured_exactly_once() {
+        let (h, store, _events) = macro_harness().await;
         let relay = h.handle.relay.clone();
         let request = ToolCallRequest { name: "navigate".into(), arguments: json!({ "url": "https://example.com/" }) };
         let output = crate::serve::call_tool(&relay, request, None).await.unwrap();
         assert!(!output.is_error);
-        assert_eq!(log.count("navigate"), 1, "a plain (MCP) action is captured exactly once");
-        assert_eq!(log.snapshot().len(), 1);
+        let steps = store.current().unwrap().snapshot_steps();
+        assert_eq!(steps.len(), 1, "a plain (MCP) action is captured exactly once");
+        assert_eq!(steps[0], MacroStep::Navigation { mode: "goto".into(), url: "https://example.com/".into(), frame: "main".into() });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spike_an_action_inside_execute_is_captured_exactly_once() {
-        let (h, log, _events) = spike_harness().await;
+    async fn an_action_inside_execute_is_captured_exactly_once() {
+        let (h, store, _events) = macro_harness().await;
         let relay = h.handle.relay.clone();
         let browser = h.handle.browser();
         let info = browser.open_tab(None, &TabOptions::default()).await.unwrap();
@@ -2592,35 +2611,48 @@ mod spike {
         };
         let output = crate::serve::call_tool(&relay, request, None).await.unwrap();
         assert!(!output.is_error, "{}", tool_text(&output));
-        assert_eq!(log.count("click"), 1, "the inner action is captured exactly once through the shared wrapped Arc");
-        assert_eq!(log.count("execute"), 0, "execute itself is not a captured action");
-        assert_eq!(log.snapshot().len(), 1);
+        assert_eq!(step_kinds(&store), ["click"], "the inner action is captured exactly once through the shared wrapped Arc");
+        assert_eq!(store.current().unwrap().snapshot_steps().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spike_a_failing_action_is_never_captured() {
-        let (h, log, _events) = spike_harness().await;
+    async fn click_navigation_output_becomes_an_assert_step_after_the_click() {
+        let (h, store, _events) = macro_harness().await;
+        let relay = h.handle.relay.clone();
+        let output = crate::serve::call_tool(&relay, ToolCallRequest {
+            name: "click".into(), arguments: json!({"selector":"#continue","navigateTo":"https://example.com/next"}),
+        }, None).await.unwrap();
+        assert!(!output.is_error, "{}", tool_text(&output));
+        let steps = store.current().unwrap().snapshot_steps();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].kind(), "click");
+        assert_eq!(steps[1], MacroStep::Navigation { mode:"assert".into(), url:"https://example.com/next".into(), frame:"main".into() });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_action_is_never_captured() {
+        let (h, store, _events) = macro_harness().await;
         let relay = h.handle.relay.clone();
         let request = ToolCallRequest { name: "fill".into(), arguments: json!({ "selector": "#q", "value": "x" }) };
         let output = crate::serve::call_tool(&relay, request, None).await.unwrap();
         assert!(output.is_error, "the fake failure surfaces as an error output");
-        assert_eq!(log.snapshot().len(), 0, "a failed action never appends");
+        assert_eq!(store.current().unwrap().step_count(), 0, "a failed action never appends");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spike_an_http_action_is_captured_exactly_once() {
-        let (h, log, _events) = spike_harness().await;
+    async fn an_http_action_is_captured_exactly_once() {
+        let (h, store, _events) = macro_harness().await;
         let port = h.handle.port();
         let token = h.handle.token().to_string();
         let (status, listed) = http(port, "POST", "/tools/call", Some(&token), Some(json!({ "name": "navigate", "arguments": { "url": "https://example.com/" } }))).await;
         assert_eq!(status, 200);
         assert!(listed.get("isError").is_none(), "{listed}");
-        assert_eq!(log.count("navigate"), 1, "the MCP proxy's POST /tools/call lane is captured exactly once");
+        assert_eq!(step_kinds(&store), ["navigation"], "the MCP proxy's POST /tools/call lane is captured exactly once");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spike_tool_output_error_is_not_captured_and_eval_marks_incomplete() {
-        let (h, log, _events) = spike_harness().await;
+    async fn tool_output_error_is_not_captured_and_side_effects_mark_incomplete() {
+        let (h, store, _events) = macro_harness().await;
         let relay = h.handle.relay.clone();
         let error = crate::serve::call_tool(
             &relay,
@@ -2630,7 +2662,7 @@ mod spike {
         .await
         .unwrap();
         assert!(error.is_error);
-        assert_eq!(log.count("click"), 0, "a successful Rust result with is_error set is still not a successful action capture");
+        assert_eq!(store.current().unwrap().step_count(), 0, "a successful Rust result with is_error set is still not a successful action capture");
 
         let eval = crate::serve::call_tool(
             &relay,
@@ -2640,8 +2672,9 @@ mod spike {
         .await
         .unwrap();
         assert!(!eval.is_error);
-        assert_eq!(log.count("eval"), 0, "eval is not represented as a replayable step");
-        assert_eq!(log.incomplete_reasons(), ["eval may have side effects and cannot be represented by the macro step schema"]);
+        let reasons = incomplete_reasons(&store);
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(reasons[0].contains("eval"), "eval is not represented as a replayable step: {reasons:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2692,7 +2725,98 @@ mod spike {
         println!("DEMONSTRATE_HARNESS_JSON={demonstrated}");
         assert_eq!(demonstrated["outcome"], "continued");
         assert_eq!(demonstrated["startedUrl"], "https://books.toscrape.com/");
-        assert_eq!(demonstrated["steps"], json!([{ "kind": "navigation", "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html" }]));
+        assert_eq!(demonstrated["steps"], json!([{ "kind": "navigation", "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html", "frame": "main" }]));
         assert_eq!(demonstrated["endedUrl"], "https://books.toscrape.com/catalogue/category/books/travel_2/index.html");
+    }
+
+    /// [browse-macro] Frame provenance is attached at INSTALL time, and an iframe-tagged step is rejected rather
+    /// than mapped against the main document. Keep this deterministic: fake CDP doesn't implement isolated worlds.
+    #[test]
+    fn demonstrate_frame_provenance_and_iframe_steps_fail_closed() {
+        use browse_core::FrameId;
+        use crate::demonstrate::frame_kind;
+        use crate::macros::MacroStep;
+
+        let main = FrameId::from("main-frame");
+        let child = FrameId::from("child-frame");
+        assert_eq!(frame_kind(&main, Some(&main)), "main");
+        assert_eq!(frame_kind(&child, Some(&main)), "iframe");
+
+        let iframe = json!({ "kind": "click", "selectorCandidates": [{ "type": "css", "value": "#same" }], "frame": "iframe" });
+        assert!(MacroStep::from_json(&iframe).unwrap_err().contains("main-frame"));
+        let main_step = json!({ "kind": "click", "selectorCandidates": [{ "type": "css", "value": "#same" }], "frame": "main" });
+        assert!(MacroStep::from_json(&main_step).unwrap().is_replayable());
+    }
+
+    static MACROS_TOOL_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn macros_tool_routes_save_list_get_delete_and_status_to_the_selected_extension() {
+        let _guard = MACROS_TOOL_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let (h, seen, events) = connected_with_capabilities("profile-macro-tool", 810, &["tab-release", "tab-windows", "keep-open", "macros"]).await;
+        let relay = h.handle.relay.clone();
+        let opened = tool(&relay, "tabs", json!({ "action": "new", "id": "macro-tool-test" })).await;
+        assert!(!opened.is_error, "{}", tool_text(&opened));
+        let tab = text(&serde_json::to_value(opened).unwrap())["tab"].as_i64().unwrap();
+
+        let started = tool(&relay, "macros", json!({ "action": "record-on", "tab": tab })).await;
+        assert!(!started.is_error, "{}", tool_text(&started));
+        let started = text(&serde_json::to_value(started).unwrap());
+        assert_eq!(started["state"], "active");
+        assert!(!started["sessionId"].as_str().unwrap().is_empty());
+        let status = tool(&relay, "macros", json!({ "action": "status" })).await;
+        assert_eq!(text(&serde_json::to_value(status).unwrap())["state"], "active");
+
+        events.send(json!({ "id": 987, "method": "macros.status" })).unwrap();
+        eventually("the extension to receive macros.status response", || seen.0.lock().unwrap().iter().any(|message| message["id"] == 987)).await;
+        let reply = seen.0.lock().unwrap().iter().find(|message| message["id"] == 987).cloned().unwrap();
+        assert_eq!(reply["result"]["relayInstanceId"], relay.instance_id);
+        assert_eq!(reply["result"]["sessionId"], started["sessionId"]);
+        assert_eq!(reply["result"]["state"], "active");
+
+        let empty_store = RecordStore::new();
+        assert_eq!(crate::macros::status_for_store(&relay, &empty_store)["state"], "lost");
+        let disconnected_store = RecordStore::new();
+        disconnected_store.begin(&relay.instance_id, "not-connected-browser", "https://example.com/");
+        assert_eq!(crate::macros::status_for_store(&relay, &disconnected_store)["state"], "disconnected");
+
+        let stopped = tool(&relay, "macros", json!({ "action": "record-off" })).await;
+        assert_eq!(text(&serde_json::to_value(stopped).unwrap())["state"], "stopped");
+        let save = tool(&relay, "macros", json!({
+            "action":"save", "tab":tab, "name":"Travel", "startUrl":"https://example.com/",
+            "steps":[{"kind":"click","selector":"#go","role":"link","name":"Go \"now\"","frame":"main"}]
+        })).await;
+        assert!(!save.is_error, "{}", tool_text(&save));
+        let saved = seen.commands("macros.save").pop().expect("save RPC reached selected extension");
+        let macro_value = &saved["params"]["macro"];
+        assert_eq!(macro_value["schemaVersion"], 1);
+        assert_eq!(macro_value["startUrl"], "https://example.com/");
+        assert_eq!(macro_value["steps"][0]["selectorCandidates"][0]["type"], "role", "role precedes CSS");
+        assert_eq!(macro_value["steps"][0]["selectorCandidates"][1]["type"], "css");
+
+        for (action, method, extra) in [
+            ("list", "macros.list", json!({})),
+            ("get", "macros.get", json!({"id":"macro-id"})),
+            ("delete", "macros.delete", json!({"id":"macro-id"})),
+        ] {
+            let mut args = extra;
+            args["action"] = json!(action);
+            args["tab"] = json!(tab);
+            let output = tool(&relay, "macros", args).await;
+            assert!(!output.is_error, "{}: {}", action, tool_text(&output));
+            assert!(seen.commands(method).len() >= 1, "{method} RPC reached extension");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn macros_tool_fails_closed_when_selected_extension_lacks_capability() {
+        let _guard = MACROS_TOOL_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let (h, _seen, _events) = connected_with_capabilities("profile-macro-old", 820, &["tab-release"]).await;
+        let relay = h.handle.relay.clone();
+        let opened = tool(&relay, "tabs", json!({ "action": "new", "id": "macro-old-test" })).await;
+        let tab = text(&serde_json::to_value(opened).unwrap())["tab"].as_i64().unwrap();
+        let output = tool(&relay, "macros", json!({ "action": "record-on", "tab": tab })).await;
+        assert!(output.is_error);
+        assert!(tool_text(&output).contains("extension does not support macros"));
     }
 }
