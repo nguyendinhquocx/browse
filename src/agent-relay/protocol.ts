@@ -131,9 +131,8 @@ export type MacroStep =
   | { readonly kind: "check"; readonly selectorCandidates: MacroSelector[]; readonly checked: boolean; readonly frame: "main" }
   | { readonly kind: "select"; readonly selectorCandidates: MacroSelector[]; readonly value: string; readonly frame: "main" }
   | { readonly kind: "press"; readonly key: string; readonly frame: "main" }
-  // `waitKind` stands in for the spec's wait `{kind: url|selector}`, which would collide with the step's own
-  // discriminator; Task 2's mapping confirms the final field name.
-  | { readonly kind: "wait"; readonly waitKind: "url" | "selector"; readonly value: string; readonly timeoutMs: number; readonly frame: "main" }
+  // Mapping T2 (mapping.md) chốt: discriminator `kind:"wait"`, điều kiện nằm ở field `condition` — khớp Rust MacrosTool serialization.
+  | { readonly kind: "wait"; readonly condition: "url" | "selector"; readonly value: string; readonly timeoutMs: number; readonly frame: "main" }
   | { readonly kind: "navigation"; readonly mode: "goto" | "assert"; readonly url: string; readonly frame: "main" }
   // A recorded action replay can't represent (an iframe step, an eval with side effects): the macro keeps the
   // step marked and carries `incomplete` so replay fails loudly instead of skipping it silently.
@@ -187,7 +186,7 @@ function validateMacroStep(value: unknown, index: number): asserts value is Json
       if (value.count !== undefined && value.count !== 1) return fail("count (only one key press)")
       break
     case "wait":
-      if (value.waitKind !== "url" && value.waitKind !== "selector") return fail("waitKind")
+      if (value.condition !== "url" && value.condition !== "selector") return fail("condition")
       if (typeof value.value !== "string") return fail("value")
       if (typeof value.timeoutMs !== "number" || !Number.isFinite(value.timeoutMs)) return fail("timeoutMs")
       break
