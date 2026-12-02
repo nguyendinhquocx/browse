@@ -200,9 +200,7 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
     let _ = port::write_last_port(&paths, configured, addr.port());
     // Sessions are gone: tabs are the handle, and their registry replaces the session catalog.
     let _ = std::fs::remove_file(paths.legacy_session_catalog(configured));
-    for entry in crate::registry::load(&paths.tab_registry(configured)) {
-        relay.st().restorable.insert(entry.target_id.clone(), entry);
-    }
+    relay.st().load_restorable(crate::registry::load(&paths.tab_registry(configured)));
     relay.ready.store(true, Ordering::SeqCst);
     rlog!(
         "relay.ready",
@@ -692,7 +690,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
             let mut st = relay.st();
             let busy = st.tab_call_busy(tab) || st.chosen_reserved(chosen);
             if !busy {
-                st.chosen_calls.insert(id, tab);
+                st.calls.chosen.insert(id, tab);
             }
             busy
         };
@@ -705,10 +703,15 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let started = Instant::now();
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, InFlight { tool: name.clone(), tab, since: started });
     let declares_output = tool.spec().output_schema.is_some();
-    let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move { tool.call(context, arguments).await })))));
+    let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move {
+        let Ok(()) = start_rx.await else { anyhow::bail!("call cancelled before start") };
+        tool.call(context, arguments).await
+    })))));
     relay.call_started(id, task.abort_handle(), client_pid, key);
+    let _ = start_tx.send(());
     let outcome = task.await;
-    let stopped = relay.st().stopped.remove(&id);
+    let stopped = relay.st().calls.stopped.remove(&id);
     let used = relay.call_finished(id);
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
     let ms = started.elapsed().as_millis() as u64;
@@ -816,10 +819,10 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
         let mut st = relay.st();
         let mut alive = HashMap::new();
         let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| browse_core::sys::process_alive(pid));
-        let mut dead: Vec<u32> = st.calls.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
+        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
         dead.sort();
         dead.dedup();
-        st.clients.retain(|pid| alive(*pid));
+        st.calls.clients.retain(|pid| alive(*pid));
         dead
     };
     for pid in dead {
@@ -834,31 +837,31 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
 /// step with the options page's list (10 min, 30 min, 1 hour, never; src/status/settings.tsx).
 const SHORTEST_IDLE_SETTING: Duration = Duration::from_secs(10 * 60);
 
-/// How long an extension tab may stay idle: the browser's idleMinutes setting (None for never). A browser that
-/// can't say (an extension too old for `settings.get`) gets the relay's `fallback`; one that isn't connected gets
-/// None, since its tabs can't be closed now anyway.
+/// How long a lent extension tab may stay idle: the browser's pushed `idleMinutes` setting (None for never),
+/// falling back to `settings.get` only for older extensions that don't push it in their `settings` event. A browser
+/// too old for `settings.get` gets `fallback`; one that isn't connected gets None.
 async fn extension_idle_ttl(relay: &Arc<Relay>, link_key: &str, fallback: Option<Duration>) -> Option<Duration> {
     let link = relay.st().link(link_key).filter(|l| l.connected())?;
+    if let Some(ttl) = link.idle_ttl() {
+        return ttl;
+    }
     match relay.ext_link(&link, "settings.get", Value::Null).await {
-        Ok(answer) => {
-            let settings = crate::settings::from_extension(&answer).ok()?;
-            let minutes = settings.iter().find(|(k, _)| k == "idleMinutes").and_then(|(_, v)| v.parse::<u64>().ok())?;
-            (minutes > 0).then(|| Duration::from_secs(minutes * 60))
-        }
+        Ok(answer) => crate::settings::from_extension(&answer).ok().and_then(|s| crate::settings::idle_ttl(&s)),
         Err(error) if error.to_string().contains("Invalid extension command") => fallback,
         Err(_) => None,
     }
 }
 
-/// Tabs no call used for their idle time: an agent's closes, a lent one goes back to the user. A tab in a browser
-/// the extension drives follows that browser's idleMinutes setting, so `never` leaves it open; a directly driven tab
-/// uses `direct_ttl` (OPENCODE_BROWSER_IDLE_TAB_TTL_MS, None for never).
+/// Tabs the relay itself owns idle cleanup for: directly driven tabs close or release past `direct_ttl`
+/// (OPENCODE_BROWSER_IDLE_TAB_TTL_MS, None for never), and lent extension tabs detach back to the user past their
+/// browser's `idleMinutes` setting. Agent-opened extension tabs are closed by the extension's own `TabCleanup` alarm,
+/// which sees active/audible/pinned/ungrouped state in Chrome.
 pub(crate) async fn reap_idle(relay: &Arc<Relay>, direct_ttl: Option<Duration>) {
     let shortest = direct_ttl.map_or(SHORTEST_IDLE_SETTING, |ttl| ttl.min(SHORTEST_IDLE_SETTING));
     let mut ttls: HashMap<String, Option<Duration>> = HashMap::new();
     let mut idle = Vec::new();
     for candidate in relay.idle_candidates().into_iter().filter(|c| c.idle >= shortest) {
-        let ttl = if relay.is_direct_tab(candidate.tab) {
+        let ttl = if candidate.direct {
             direct_ttl
         } else if let Some(ttl) = ttls.get(&candidate.link_key) {
             *ttl
@@ -868,17 +871,15 @@ pub(crate) async fn reap_idle(relay: &Arc<Relay>, direct_ttl: Option<Duration>) 
             ttl
         };
         if ttl.is_some_and(|ttl| candidate.idle >= ttl) {
-            idle.push((candidate.tab, candidate.owner));
+            idle.push((candidate.tab, candidate.owner, candidate.direct));
         }
     }
-    for (tab, owner) in idle {
+    for (tab, owner, direct) in idle {
         rlog!("tab.reaped", tabId = tab, owner = owner.name());
-        if relay.is_direct_tab(tab) {
+        if direct {
             let _ = relay.close_or_release_why(tab, "idle").await;
-        } else if owner == crate::relay::Owner::User {
+        } else {
             let _ = relay.detach_tab(tab, "idle").await;
-        } else if relay.ext_tab(tab, "tabs.remove", json!({})).await.is_ok() {
-            relay.remove_tab(tab, crate::tabs::Release { gone: true, ..Default::default() }, "idle");
         }
     }
 }

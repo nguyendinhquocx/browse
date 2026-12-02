@@ -20,11 +20,12 @@ pub enum BrowserRef {
     Direct(Arc<DriverEntry>),
 }
 
-/// A tab idle cleanup may close (`Relay::idle_candidates`).
+/// A tab the relay's idle sweep may close or release (`Relay::idle_candidates`).
 #[derive(Debug, Clone)]
 pub struct IdleCandidate {
     pub tab: i64,
     pub owner: Owner,
+    pub direct: bool,
     pub link_key: String,
     pub idle: Duration,
 }
@@ -142,7 +143,7 @@ impl Relay {
             if let Some(entry) = st.tabs.get_mut(&tab) {
                 entry.touch();
             }
-            match st.calls.get_mut(&id) {
+            match st.calls.running.get_mut(&id) {
                 Some(call) => call.tabs.insert(tab) && !was,
                 None => false,
             }
@@ -225,13 +226,7 @@ impl Relay {
                 None
             } else {
                 let paired = !crate::pairing::read_browser_pairings(&self.paths).is_empty();
-                if paired && self.age() < COLD_START_WAIT {
-                    Some(self.cold_start_wait())
-                } else if !st.links.is_empty() || st.last_connected.is_some_and(|at| at.elapsed() < RECENT_CONNECTION) {
-                    Some(RECONNECT_WAIT)
-                } else {
-                    Some(Duration::ZERO)
-                }
+                Some(self.extension_wait_window(&st, paired, Duration::ZERO))
             }
         };
         let Some(wait) = wait else { return self.link_for(None).await.map(BrowserRef::Extension) };
@@ -290,17 +285,22 @@ impl Relay {
         let paired = !crate::pairing::read_browser_pairings(&self.paths).is_empty();
         let wait = {
             let st = self.st();
-            if paired && !st.connected() && self.age() < COLD_START_WAIT {
-                self.cold_start_wait()
-            } else if !st.links.is_empty() || st.last_connected.is_some_and(|at| at.elapsed() < RECENT_CONNECTION) {
-                RECONNECT_WAIT
-            } else {
-                FIRST_CONNECTION_WAIT
-            }
+            self.extension_wait_window(&st, paired, FIRST_CONNECTION_WAIT)
         };
         self.wait_until(wait, State::connected).await;
         let link = self.st().links.iter().find(|l| l.connected()).cloned();
         link.ok_or_else(|| anyhow!("{}", self.not_connected_advice()))
+    }
+
+    /// How long to wait for a paired/recently connected extension to come back, or `unpaired_wait` if none was seen.
+    fn extension_wait_window(&self, st: &State, paired: bool, unpaired_wait: Duration) -> Duration {
+        if paired && !st.connected() && self.age() < COLD_START_WAIT {
+            self.cold_start_wait()
+        } else if !st.links.is_empty() || st.last_connected.is_some_and(|at| at.elapsed() < RECENT_CONNECTION) {
+            RECONNECT_WAIT
+        } else {
+            unpaired_wait
+        }
     }
 
     pub fn not_connected_advice(&self) -> String {
@@ -347,19 +347,28 @@ impl Relay {
             .collect()
     }
 
-    /// Tabs idle cleanup may close: no call used them for `ttl`. A call, a handoff, a capture or a recording on a tab
-    /// keeps it open, and so does `keepOpen`.
+    /// Direct tabs and lent extension tabs the relay's idle sweep would reap after `ttl`.
+    #[cfg(test)]
     pub fn idle_tabs(&self, ttl: Duration) -> Vec<(i64, Owner)> {
         self.idle_candidates().into_iter().filter(|c| c.idle >= ttl).map(|c| (c.tab, c.owner)).collect()
     }
 
-    /// Every tab idle cleanup may close, with how long no call used it and its browser's link.
+    /// Every tab the relay's own idle sweep may close or release, with how long no call used it and its browser's link.
+    /// Agent-opened extension tabs are owned by the extension's `TabCleanup` alarm, which sees whether the user
+    /// activated, pinned, ungrouped, or is playing audio in the tab.
     pub fn idle_candidates(&self) -> Vec<IdleCandidate> {
         let st = self.st();
         st.tabs
             .values()
-            .filter(|t| !t.options.keep_open && !t.closing && !t.focused && st.handoff_for_tab(t.id).is_none() && !st.tab_busy(t.id))
-            .map(|t| IdleCandidate { tab: t.id, owner: t.owner, link_key: t.link_key.clone(), idle: t.last_used.elapsed() })
+            .filter(|t| {
+                (t.is_direct() || t.owner == Owner::User)
+                    && !t.options.keep_open
+                    && !t.closing
+                    && !t.is_focused()
+                    && st.handoff_for_tab(t.id).is_none()
+                    && !st.tab_busy(t.id)
+            })
+            .map(|t| IdleCandidate { tab: t.id, owner: t.owner, direct: t.is_direct(), link_key: t.link_key.clone(), idle: t.last_used.elapsed() })
             .collect()
     }
 
@@ -492,10 +501,11 @@ pub(crate) fn tab_read_only(st: &crate::relay::State, tab: TabId) -> Option<bool
         .or_else(|| st.restorable.values().find(|held| held.tab == tab).map(|held| held.options.read_only))
 }
 
-/// Semantic policy enforced at the `TabDriver` boundary for every protocol the relay hosts.
-struct RelayTabPolicy {
-    relay: Arc<Relay>,
-    tab: TabId,
+/// Semantic policy enforced at the `TabDriver` boundary for every protocol the relay hosts (both Chrome extension
+/// tabs and direct WebDriver BiDi tabs).
+pub(crate) struct RelayTabPolicy {
+    pub(crate) relay: Arc<Relay>,
+    pub(crate) tab: TabId,
 }
 
 #[async_trait]
@@ -505,19 +515,22 @@ impl TabPolicy for RelayTabPolicy {
     }
 
     async fn check_navigation(&self, url: &str) -> Result<(), String> {
-        let st = self.relay.st();
-        let allowed = st
-            .tabs
-            .get(&self.tab)
-            .and_then(|t| t.options.allowed_origins.as_deref());
-        if let Some(allowed) = allowed
-            && let Ok(rules) = crate::domain::parse_origin_patterns(allowed)
-            && !crate::domain::check_url(url, &rules, false).allowed()
-        {
-            return Err(format!(
-                "browse blocked navigation to {url}: not in allowedOrigins ({})",
-                allowed.join(", ")
-            ));
+        if let Some(refusal) = crate::guardrails::guard("Page.navigate", &json!({ "url": url }), false, &Vec::new) {
+            return Err(refusal);
+        }
+        if crate::drivers::is_javascript(url) {
+            return Err("browse blocked navigate to a javascript: URL: run script with the evaluate tool instead".into());
+        }
+        let options = self.relay.st().tabs.get(&self.tab).map(|t| t.options.clone()).unwrap_or_default();
+        match self.relay.navigation_refusal(&options, Some(self.tab), "navigate", url).await {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
+    fn check_input(&self, action: &str) -> Result<(), String> {
+        if self.relay.st().handoffs.contains_key(&self.tab) {
+            return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
         }
         Ok(())
     }
@@ -529,7 +542,7 @@ pub struct RelayBrowser(pub Arc<Relay>);
 
 impl RelayBrowser {
     /// Raw CDP handle for a tab (used by relay-internal CDP guardrail tests, `tab_driver` and `bring_to_front`).
-    pub async fn cdp(&self, tab: TabId) -> anyhow::Result<Arc<dyn Cdp>> {
+    pub(crate) async fn cdp(&self, tab: TabId) -> anyhow::Result<Arc<dyn Cdp>> {
         self.0.await_tab(tab).await;
         self.0.usable_tab(tab)?;
         if self.0.is_direct_tab(tab) {
@@ -537,13 +550,8 @@ impl RelayBrowser {
         }
         self.0.note_call_tab(tab);
         let mut st = self.0.st();
-        let entry = st.tabs.get_mut(&tab).context("The tab went away")?;
-        if let Some(cdp) = &entry.cdp {
-            return Ok(cdp.clone());
-        }
-        let cdp = Arc::new(crate::cdp::TabCdp { relay: self.0.clone(), tab, events: entry.events.downgrade() });
-        entry.cdp = Some(cdp.clone());
-        Ok(cdp)
+        let ext = st.tabs.get_mut(&tab).context("The tab went away")?.extension_mut().context("Tab is not a CDP extension tab")?;
+        Ok(ext.cdp(&self.0, tab))
     }
 }
 
@@ -583,17 +591,10 @@ impl Browser for RelayBrowser {
         if let Some(driver) = &entry.driver {
             return Ok(driver.clone());
         }
-        if entry.backend.is_direct() {
+        let Some(ext) = entry.extension_mut() else {
             bail!("Tab {tab} lost its browser driver");
-        }
-        let cdp = match &entry.cdp {
-            Some(cdp) => cdp.clone(),
-            None => {
-                let cdp = Arc::new(crate::cdp::TabCdp { relay: self.0.clone(), tab, events: entry.events.downgrade() });
-                entry.cdp = Some(cdp.clone());
-                cdp
-            }
         };
+        let cdp = ext.cdp(&self.0, tab);
         let raw: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(cdp);
         let policy = Arc::new(RelayTabPolicy { relay: self.0.clone(), tab });
         let driver: Arc<dyn TabDriver> = GuardedTabDriver::new(raw, policy);
@@ -632,13 +633,9 @@ impl Browser for RelayBrowser {
             st.last_activity = Instant::now();
             let was = st.tab_busy(tab);
             let Some(entry) = st.tabs.get_mut(&tab) else { return };
-            if busy {
-                entry.busy_keys.insert(key.to_string());
-            } else {
-                entry.busy_keys.remove(key);
-            }
+            let key_changed = if busy { entry.busy_keys.insert(key.to_string()) } else { entry.busy_keys.remove(key) };
             entry.touch();
-            was != st.tab_busy(tab)
+            was != st.tab_busy(tab) || (key == "recording" && key_changed)
         };
         if changed {
             self.0.refresh_presentation(tab, false);
@@ -660,8 +657,8 @@ impl Browser for RelayBrowser {
 
     async fn connected_locally(&self, tab: TabId) -> bool {
         let st = self.0.st();
-        if let Some(entry) = st.tabs.get(&tab).and_then(|t| t.backend.direct()) {
-            return entry.local;
+        if let Some(direct) = st.tabs.get(&tab).and_then(|t| t.direct()) {
+            return direct.entry.local;
         }
         st.browser_tab(tab).map(|(link, _)| link.local).unwrap_or(false)
     }
@@ -674,6 +671,13 @@ impl Browser for RelayBrowser {
             self.0.await_tab(tab).await;
         }
         tab_read_only(&self.0.st(), tab).unwrap_or(false)
+    }
+
+    async fn check_input(&self, tab: TabId, action: &str) -> Result<(), String> {
+        if self.0.st().handoffs.contains_key(&tab) {
+            return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
+        }
+        Ok(())
     }
 
     /// A numeric tab id, or a caller-chosen id like `work-mail`.

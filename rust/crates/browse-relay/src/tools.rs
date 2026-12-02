@@ -140,7 +140,7 @@ impl Tool for TabsTool {
 /// Brings the tabs' URLs and titles up to date from the browser, briefly.
 async fn refresh_titles(relay: &Arc<Relay>) {
     crate::drivers::refresh_direct_titles(relay).await;
-    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| !t.backend.is_direct()).map(|t| t.id).collect();
+    let tabs: Vec<i64> = relay.st().tabs.values().filter(|t| !t.is_direct()).map(|t| t.id).collect();
     let lookups = tabs.into_iter().map(|tab| async move { (tab, relay.debugger(tab, None, "Target.getTargetInfo", json!({}), Some(Duration::from_secs(2))).await) });
     for (tab, result) in futures_util::future::join_all(lookups).await {
         if let Ok(result) = result
@@ -420,7 +420,11 @@ impl Tool for SettingsTool {
         let after = if writable.is_empty() {
             before.clone()
         } else {
-            read(relay.ext_link(&link, "settings.set", json!({ "values": crate::settings::to_extension(&writable) })).await)?
+            let after = read(relay.ext_link(&link, "settings.set", json!({ "values": crate::settings::to_extension(&writable) })).await)?;
+            if link.idle_ttl().is_some() {
+                link.set_idle_ttl(crate::settings::idle_ttl(&after));
+            }
+            after
         };
         crate::rlog!("settings.set", changes = writable.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>().join(","));
         Ok(json_output(crate::settings::describe_changes(&before, &after, &requested)))
