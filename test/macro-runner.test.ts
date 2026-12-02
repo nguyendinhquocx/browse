@@ -79,6 +79,7 @@ const matched = (document: Document, candidate: MacroSelector) => expect(matchCa
 const candidates = (...parts: [string, string][]): MacroSelector[] => parts.map(([type, value]) => ({ type, value }) as MacroSelector)
 
 describe("selector candidate resolution", () => {
+
   test("role is tried before css, and a matching role short-circuits (no css query at all)", () => {
     const button = el("button", {}, "Save")
     const document = doc([button])
@@ -99,7 +100,7 @@ describe("selector candidate resolution", () => {
     matched(document, candidates(["role", "button"], ["css", "#ok"])[1]!).toBe(input)
   })
 
-  test("role matches explicit roles, implicit tag roles, and a /name suffix", () => {
+  test("role matches explicit roles, implicit tag roles, and the Rust [name=\"...\"] grammar", () => {
     const explicit = el("div", { role: "switch" })
     const checkbox = el("input", { type: "checkbox" })
     const save = el("button", {}, "Save")
@@ -107,17 +108,17 @@ describe("selector candidate resolution", () => {
     const document = doc([explicit, checkbox, cancel, save])
     matched(document, candidates(["role", "switch"])[0]!).toBe(explicit)
     matched(document, candidates(["role", "checkbox"])[0]!).toBe(checkbox)
-    matched(document, candidates(["role", "button/Save"])[0]!).toBe(save)
-    matched(document, candidates(["role", "button/SAVE"])[0]!).toBe(save)
+    matched(document, candidates(["role", 'role=button[name="Save"]'])[0]!).toBe(save)
+    matched(document, candidates(["role", 'role=button[name="SAVE"]'])[0]!).toBe(save)
     // Case is folded, but the name must still match: no target-less role/name pair invents one.
-    matched(document, candidates(["role", "button/Delete"])[0]!).toBeUndefined()
+    matched(document, candidates(["role", 'role=button[name="Delete"]'])[0]!).toBeUndefined()
   })
 
   test("aria-label counts as the accessible name for role candidates", () => {
     const icon = el("span", { role: "button", "aria-label": "Close dialog" })
     const document = doc([icon])
-    matched(document, candidates(["role", "button/Close dialog"])[0]!).toBe(icon)
-    matched(document, candidates(["role", "button/Close"])[0]!).toBeUndefined()
+    matched(document, candidates(["role", 'role=button[name="Close dialog"]'])[0]!).toBe(icon)
+    matched(document, candidates(["role", 'role=button[name="Close"]'])[0]!).toBeUndefined()
   })
 
   test("text matches the innermost element carrying exactly that text", () => {
@@ -307,5 +308,22 @@ describe("step replay (runStep)", () => {
     runnerListener!({ action: "macro.step", step: { kind: "unsupported", reason: "nope", frame: "main" } }, {}, sendResponse)
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(answer).toEqual({ ok: false, error: expect.stringContaining("nope") })
+  })
+})
+
+// [browse-macro] Rust recorder grammar: candidate value "role=button[name=\"Save\"]"
+describe("matchCandidate role — Rust selector grammar", () => {
+  test("parses role=button[name=\"...\"] with the Rust selector grammar", () => {
+    const button = el("button", { id: "b1" }, "Save changes")
+    const link = el("a", { href: "#", role: "link", "aria-label": "Travel" }, "x")
+    const d = doc([button, link])
+    expect(matchCandidate(d, { type: "role", value: 'role=button[name="Save changes"]' })).toBe(button)
+    expect(matchCandidate(d, { type: "role", value: "role=button[name=\"Save xyz\"]" })).toBeUndefined()
+    expect(matchCandidate(d, { type: "role", value: "role=link" })).toBe(link)
+    expect(matchCandidate(d, { type: "role", value: 'role=link[name="Travel"]' })).toBe(link)
+  })
+  test("bare role without prefix still works (hand-written macros)", () => {
+        const bare = el("button", {}, "Save")
+    expect(matchCandidate(doc([bare]), { type: "role", value: "button" })).toBe(bare)
   })
 })

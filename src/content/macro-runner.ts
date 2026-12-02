@@ -125,6 +125,15 @@ export async function resolveActionable(doc: Document, candidates: readonly Macr
   }
 }
 
+/** Unescapes the `[name="…"]` suffix of a Rust selector-grammar role candidate (JSON string escaping). */
+function unescapeName(escaped: string): string {
+  try {
+    return JSON.parse(`"${escaped}"`) as string
+  } catch {
+    return escaped
+  }
+}
+
 export function matchCandidate(doc: Document, candidate: MacroSelector): Element | undefined {
   switch (candidate.type) {
     case "css":
@@ -134,10 +143,14 @@ export function matchCandidate(doc: Document, candidate: MacroSelector): Element
         return undefined // an invalid recorded selector just doesn't match
       }
     case "role": {
-      // `value` is a role ("button") or a role with its accessible name ("button/Save").
-      const slash = candidate.value.indexOf("/")
-      const role = slash === -1 ? candidate.value : candidate.value.slice(0, slash)
-      const name = slash === -1 ? undefined : candidate.value.slice(slash + 1)
+      // Rust recorder value follows the browse-page selector grammar: "role=button" or
+      // "role=button[name=\"Save\"]" (macros.rs CandidateKind::Role, target.rs:416). Also accept a bare
+      // role ("button") so hand-written macros stay replayable.
+      let raw = candidate.value
+      if (raw.startsWith("role=")) raw = raw.slice(5)
+      const bracket = /^([^\[]+)\[name="((?:[^"\\]|\\.)*)"\]$/.exec(raw)
+      const role = (bracket ? bracket[1] : raw).trim()
+      const name = bracket ? unescapeName(bracket[2]) : undefined
       if (!role) return undefined
       for (const el of doc.querySelectorAll("*")) if (roleMatches(el, role) && (name === undefined || nameMatches(doc, el, name))) return el
       return undefined
