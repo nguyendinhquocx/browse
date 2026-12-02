@@ -9,6 +9,7 @@ import {
   type PageStatus,
 } from "../../agent-relay/protocol"
 import { MUTE_TABS_KEY, muteTabs, type AgentRelayUpdate, type RelayAutoUpdate, type RelayOverrides } from "../../shared/protocol"
+import { MacroReplay } from "../macro-replay"
 import { MacroStore } from "../macro-store"
 import { AgentGroups } from "./groups"
 import { AgentWindow } from "./window"
@@ -352,8 +353,18 @@ export function createRelayCommands(deps: {
         // The relay's live answer is validated with macroRecordStatusFromJson before it is trusted.
         return await MacroStore.readRecordStatus()
       case "macros.run":
-        // Replay progress routing placeholder; the run state machine (and what start/progress/stop carry) is T4.
-        return { accepted: macroRunActionFromJson(params) }
+        // The replay engine (macro-replay.ts) owns the durable marker and drives the steps; the panel polls
+        // `progress`, `continue` confirms a waiting-input step the user typed by hand, `stop` ends the run.
+        switch (macroRunActionFromJson(params)) {
+          case "start":
+            return await MacroReplay.start(string(params, "macroId"))
+          case "continue":
+            return await MacroReplay.continueRun()
+          case "progress":
+            return await MacroReplay.progress()
+          case "stop":
+            return await MacroReplay.stop()
+        }
       case "update.notice": {
         const summary = typeof params?.summary === "string" ? params.summary.slice(0, 200) : undefined
         const command = typeof params?.command === "string" ? params.command.slice(0, 1000) : undefined

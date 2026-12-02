@@ -26,6 +26,13 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content-macro.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "permissions": [
     "debugger",
     "tabs",

@@ -1,11 +1,41 @@
-import { defineConfig } from "vite"
+import { build as viteBuild, defineConfig, type Plugin } from "vite"
 import { fileURLToPath } from "node:url"
 
-// Content scripts are classic scripts and cannot import modules, so the page-status script builds on its
-// own as a single IIFE next to the main build's output.
+// Content scripts are classic scripts and cannot import modules, so each page script builds on its own as a
+// single IIFE next to the main build's output. Vite's lib mode can't emit two IIFE entries in one pass, so the
+// macro runner (Task 4, SPEC-2026-12-02) builds in a nested pass from the same config: the outer build finishes
+// content.js, then closeBundle builds content-macro.js into the same dist/ without emptying it.
+
+const macroRunnerBuild = (mode: string): Plugin => ({
+  name: "opencode-browser-content-macro-runner",
+  apply: "build",
+  async closeBundle() {
+    await viteBuild({
+      mode,
+      root: fileURLToPath(new URL(".", import.meta.url)),
+      configFile: false,
+      publicDir: false,
+      build: {
+        outDir: "dist",
+        emptyOutDir: false,
+        target: "chrome130",
+        minify: mode !== "development",
+        sourcemap: mode === "development" ? "inline" : false,
+        lib: {
+          entry: fileURLToPath(new URL("./src/content/macro-runner.ts", import.meta.url)),
+          formats: ["iife"],
+          name: "opencodeBrowserMacroRunner",
+          fileName: () => "content-macro.js",
+        },
+      },
+    })
+  },
+})
+
 export default defineConfig(({ mode }) => ({
   root: fileURLToPath(new URL(".", import.meta.url)),
   publicDir: false,
+  plugins: [macroRunnerBuild(mode)],
   build: {
     outDir: "dist",
     emptyOutDir: false,
