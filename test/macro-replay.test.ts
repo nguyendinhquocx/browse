@@ -1,0 +1,330 @@
+import { afterAll, beforeEach, describe, expect, test } from "bun:test"
+import { installChrome } from "./chrome-stub"
+import { macroSchemaVersion } from "../src/agent-relay/protocol"
+import { MacroStore } from "../src/background/macro-store"
+
+// Task 4 (SPEC-2026-12-02): the replay engine's state machine. The content runner is a stub reply on
+// chrome.tabs.sendMessage, storage is the shared chrome-stub (with a hook that can refuse chosen writes), and
+// "killing the worker" is modelled by seeding the durable marker a crash would have left, then calling the
+// same recovery a waking worker runs.
+
+const stub = installChrome()
+
+// Imported after the stub is in place (the module registers recovery on load).
+const { MacroReplay } = await import("../src/background/macro-replay")
+
+let next = 0
+const click = (value: string) => ({ kind: "click", selectorCandidates: [{ type: "css", value }], frame: "main" })
+const macro = (steps: unknown[], overrides: Record<string, unknown> = {}) => ({
+  schemaVersion: macroSchemaVersion,
+  id: `macro-${++next}`,
+  name: `Macro ${next}`,
+  createdAt: 1_700_000_000_000 + next,
+  startUrl: "https://example.com/",
+  steps,
+  ...overrides,
+})
+
+/** What the stubbed runner answers for a macro.step message; default: everything works. */
+let runnerReply: ((message: { action: string; step?: { kind?: string } }) => unknown) | undefined
+const dispatched: { tabId: number; step: { kind: string } }[] = []
+const tabs = stub.chrome.tabs as unknown as { sendMessage: (tabId: number, message: unknown) => Promise<unknown> }
+const originalSendMessage = tabs.sendMessage
+tabs.sendMessage = async (tabId: number, message: unknown) => {
+  if ((message as { action?: string }).action !== "macro.step") return await originalSendMessage(tabId, message)
+  dispatched.push({ tabId, step: (message as { step: { kind: string } }).step })
+  if (runnerReply) return await runnerReply(message as { action: string })
+  return { ok: true }
+}
+afterAll(() => {
+  tabs.sendMessage = originalSendMessage
+})
+
+/** Refuses chosen chrome.storage.local.set calls (by the state they try to write), one refusal each. */
+const local = stub.chrome.storage.local as unknown as { set: (items: Record<string, unknown>) => Promise<void> }
+const originalSet = local.set
+let refuseWrite: ((items: Record<string, unknown>) => boolean) | undefined
+local.set = async (items) => {
+  if (refuseWrite?.(items)) {
+    refuseWrite = undefined
+    throw new Error("QUOTA_BYTES quota exceeded")
+  }
+  return await originalSet(items)
+}
+afterAll(() => {
+  local.set = originalSet
+})
+
+const readMarker = async () =>
+  ((await stub.chrome.storage.local.get("macroRunState")) as Record<string, { macroRunState?: Record<string, unknown> }>).macroRunState
+
+/** A focused window, so chrome.tabs.create has somewhere to open the replay tab. */
+const openWindow = async () => {
+  await stub.chrome.windows.create({ url: "https://example.com/" })
+  return [...stub.state.tabs.values()].at(-1)!
+}
+
+/** The replay tab start() created (the last tab in the stub). */
+const replayTab = () => [...stub.state.tabs.values()].at(-1)!
+
+const reset = async () => {
+  await stub.chrome.storage.local.remove(["macroStore", "macroRunState", "macroRecordStatus"])
+  runnerReply = undefined
+  refuseWrite = undefined
+  dispatched.length = 0
+}
+beforeEach(reset)
+
+/** The run state a crashed worker would have left behind. */
+const seedMarker = async (patch: Record<string, unknown>) => {
+  await stub.chrome.storage.local.set({
+    macroRunState: {
+      runId: "run-seeded",
+      macroId: "macro-seeded",
+      stepIndex: 1,
+      phase: "before-dispatch",
+      startedAt: 1_700_000_000_000,
+      status: "running",
+      total: 3,
+      ...patch,
+    },
+  })
+}
+
+const eventually = async (until: () => boolean | Promise<boolean>, ms = 2_000) => {
+  const deadline = Date.now() + ms
+  while (!(await until()) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10))
+}
+
+describe("running a macro", () => {
+  test("steps dispatch in order through the tab and the run completes", async () => {
+    const windowTab = await openWindow()
+    const saved = await MacroStore.save(macro([click("#a"), click("#b")]))
+    const opened = await MacroReplay.start(saved.id)
+    expect(opened.status).toBe("running")
+    expect(opened.tabId).not.toBe(windowTab.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(dispatched.map((entry) => (entry.step as { selectorCandidates?: { value?: string }[] }).selectorCandidates?.[0]?.value)).toEqual(["#a", "#b"])
+    const progress = await MacroReplay.progress()
+    expect(progress).toMatchObject({ macroId: saved.id, stepIndex: 1, phase: "completed", total: 2, status: "complete" })
+    expect(progress.idle).toBeUndefined()
+  })
+
+  test("progress is idle when nothing has run", async () => {
+    expect(await MacroReplay.progress()).toEqual({ idle: true })
+  })
+
+  test("a double run is refused clearly; Stop clears it and a new run may start", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a")]))
+    await seedMarker({ macroId: saved.id, status: "running" })
+    expect(MacroReplay.start(saved.id)).rejects.toThrow("already running")
+    await seedMarker({ macroId: saved.id, status: "interrupted" })
+    expect(MacroReplay.start(saved.id)).rejects.toThrow("interrupted")
+    await seedMarker({ macroId: saved.id, status: "waiting-input" })
+    expect(MacroReplay.start(saved.id)).rejects.toThrow("waiting for your input")
+    await MacroReplay.stop()
+    expect(await MacroReplay.progress()).toEqual({ idle: true })
+    // With the field clear, the same macro runs to completion.
+    await openWindow()
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+  })
+
+  test("stop ends a run in flight: the step under way is the last dispatch, nothing resumes", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a"), click("#b"), click("#c")]))
+    // The runner holds the first step's answer until released, so the run is parked inside it when stop lands.
+    let releaseStep: (() => void) | undefined
+    runnerReply = () => new Promise((resolve) => {
+      releaseStep = () => resolve({ ok: true })
+    })
+    void MacroReplay.start(saved.id)
+    await eventually(() => dispatched.length === 1)
+    const stopped = await MacroReplay.stop()
+    expect(stopped).toMatchObject({ stopped: true, macroId: saved.id })
+    expect(await MacroReplay.progress()).toEqual({ idle: true })
+    // The held answer arrives after the stop: the run must end, not dispatch further.
+    releaseStep!()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(dispatched.length).toBe(1)
+  })
+
+  test("missing macros and empty or non-replayable ones are refused before any tab or step", async () => {
+    expect(MacroReplay.start("macro-nope")).rejects.toThrow("Macro not found")
+    await openWindow()
+    await MacroStore.save(macro([]))
+    expect(MacroReplay.start(`macro-${next}`)).rejects.toThrow("has no steps")
+    await MacroStore.save(macro([{ kind: "unsupported", reason: "eval may have side effects", frame: "main" }], { incomplete: { reasons: ["eval"] } }))
+    expect(MacroReplay.start(`macro-${next}`)).rejects.toThrow("eval may have side effects")
+    expect(dispatched.length).toBe(0)
+    expect(await MacroReplay.progress()).toEqual({ idle: true })
+  })
+
+  test("restricted pages fail before dispatch, with the reason", async () => {
+    await MacroStore.save(macro([click("#a"), click("#b"), click("#c")]))
+    const tab = await stub.chrome.tabs.create({ url: "chrome://settings/" })
+    await seedMarker({ macroId: `macro-${next}`, tabId: tab.id })
+    await MacroReplay.recover()
+    await eventually(async () => (await MacroReplay.progress()).status === "failed")
+    expect(dispatched.length).toBe(0)
+    expect((await MacroReplay.progress()).reason).toContain("browser's own pages")
+  })
+})
+
+describe("write-ahead invariant (kill matrix)", () => {
+  test("killed before dispatch: recovery re-runs exactly the undispatched step, then finishes", async () => {
+    await MacroStore.save(macro([click("#a"), click("#b"), click("#c")]))
+    const tab = await stub.chrome.tabs.create({ url: "https://example.com/" })
+    // The crash left `before-dispatch` on step 1 (the second step): steps before it are done, this one never ran.
+    await seedMarker({ macroId: `macro-${next}`, tabId: tab.id, stepIndex: 1, phase: "before-dispatch" })
+    await MacroReplay.recover()
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    const targets = dispatched.map((entry) => (entry.step as { selectorCandidates?: { value?: string }[] }).selectorCandidates?.[0]?.value)
+    expect(targets).toEqual(["#b", "#c"])
+  })
+
+  test("killed after dispatch, before the completed marker: Interrupted, never re-dispatched", async () => {
+    await MacroStore.save(macro([click("#a"), click("#b"), click("#c")]))
+    const tab = await stub.chrome.tabs.create({ url: "https://example.com/" })
+    await seedMarker({ macroId: `macro-${next}`, tabId: tab.id, stepIndex: 1, phase: "dispatch-uncertain" })
+    await MacroReplay.recover()
+    await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
+    expect(dispatched.length).toBe(0) // the uncertain step is not replayed by anyone
+    expect((await MacroReplay.progress()).reason).toContain("may have run")
+    // And it stays interrupted until the user stops it: a new Run is refused.
+    expect(MacroReplay.start(`macro-${next}`)).rejects.toThrow("interrupted")
+  })
+
+  test("a refused marker write before dispatch: nothing is dispatched, the run fails with the reason", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a")]))
+    refuseWrite = (items) => (items.macroRunState as { phase?: string } | undefined)?.phase === "dispatch-uncertain"
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "failed")
+    expect(dispatched.length).toBe(0)
+    expect((await MacroReplay.progress()).reason).toContain("nothing was dispatched")
+    expect((await MacroReplay.progress()).reason).toContain("quota exceeded")
+  })
+
+  test("a refused completed-marker write after dispatch: the effect stays uncertain — Interrupted", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a"), click("#b")]))
+    refuseWrite = (items) => (items.macroRunState as { phase?: string } | undefined)?.phase === "completed"
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
+    // The step dispatched (its effect happened), but the marker never said so — no step may follow.
+    expect(dispatched.length).toBe(1)
+    expect(await readMarker()).toMatchObject({ stepIndex: 0, phase: "dispatch-uncertain" })
+    expect((await MacroReplay.progress()).reason).toContain("could not be saved")
+  })
+
+  test("the run's own status writes never leave a `running` marker behind on an unexpected error", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a")]))
+    // The runner answers garbage — the outcome is unknown, so the run stops as Interrupted.
+    runnerReply = () => ({ nonsense: true })
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
+    expect((await MacroReplay.progress()).reason).toContain("answered nothing usable")
+    void saved
+  })
+})
+
+describe("recorded redirects", () => {
+  test("a following assert that matches the new URL consumes itself; the run continues", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a"), { kind: "navigation", mode: "assert", url: "https://example.com/redirected", frame: "main" }, click("#c")]))
+    runnerReply = () => {
+      // The click's handler navigated the replay tab, exactly as recorded.
+      ;[...stub.state.tabs.values()].at(-1)!.url = "https://example.com/redirected"
+      return { ok: true }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(dispatched.map((entry) => (entry.step as { kind: string }).kind)).toEqual(["click", "click"]) // the assert was never dispatched
+    expect(await MacroReplay.progress()).toMatchObject({ stepIndex: 2, status: "complete" })
+  })
+
+  test("a URL change without a matching assert stops the run as Interrupted", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a"), click("#b")]))
+    runnerReply = () => {
+      ;[...stub.state.tabs.values()].at(-1)!.url = "https://example.com/somewhere-else"
+      return { ok: true }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
+    expect(dispatched.length).toBe(1)
+    expect((await MacroReplay.progress()).reason).toContain("navigated unexpectedly")
+  })
+
+  test("a goto dispatches, waits out the load, and the run continues with the next step", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([{ kind: "navigation", mode: "goto", url: "https://example.com/next", frame: "main" }, click("#b")]))
+    runnerReply = (message) => {
+      if ((message.step as { mode?: string }).mode === "goto") {
+        ;[...stub.state.tabs.values()].at(-1)!.url = "https://example.com/next"
+        return { ok: true, navigating: "goto" }
+      }
+      return { ok: true }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(dispatched.map((entry) => (entry.step as { kind: string }).kind)).toEqual(["navigation", "click"])
+  })
+
+  test("a goto whose answer is lost is confirmed from the tab, not replayed", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([{ kind: "navigation", mode: "goto", url: "https://example.com/next", frame: "main" }, click("#b")]))
+    runnerReply = (message) => {
+      if ((message.step as { mode?: string }).mode === "goto") {
+        ;[...stub.state.tabs.values()].at(-1)!.url = "https://example.com/next"
+        throw new Error("message port closed before a response was received") // the page died mid-answer
+      }
+      return { ok: true }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(dispatched.length).toBe(2)
+    expect((await MacroReplay.progress()).reason).toBeUndefined()
+  })
+})
+
+describe("redacted fills (waiting-input)", () => {
+  const redactedFill = { kind: "fill", selectorCandidates: [{ type: "css", value: "#password" }], value: "", redacted: true, frame: "main" }
+
+  test("the run pauses at a redacted fill without dispatching it; Continue goes on from the next step", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a"), redactedFill, click("#c")]))
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "waiting-input")
+    expect(dispatched.map((entry) => (entry.step as { selectorCandidates?: { value?: string }[] }).selectorCandidates?.[0]?.value)).toEqual(["#a"])
+    const progress = await MacroReplay.progress()
+    expect(progress).toMatchObject({ stepIndex: 1, phase: "before-dispatch", status: "waiting-input" })
+    expect(progress.reason).toContain("type the value on the replay tab")
+    // The user typed the value on the tab and pressed Continue: the fill is never dispatched, the run resumes.
+    const resumed = await MacroReplay.continueRun()
+    expect(resumed.status).toBe("running")
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(dispatched.map((entry) => (entry.step as { selectorCandidates?: { value?: string }[] }).selectorCandidates?.[0]?.value)).toEqual(["#a", "#c"])
+    expect(await MacroReplay.progress()).toMatchObject({ stepIndex: 2, status: "complete" })
+  })
+
+  test("Continue on a tab that moved to another origin stops the run as Interrupted", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([redactedFill, click("#c")]))
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "waiting-input")
+    replayTab().url = "https://other-origin.example/login"
+    await MacroReplay.continueRun()
+    await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
+    expect((await MacroReplay.progress()).reason).toContain("other-origin.example")
+    expect(dispatched.length).toBe(0)
+  })
+
+  test("Continue with nothing waiting is refused; the same for Stop", async () => {
+    expect(MacroReplay.continueRun()).rejects.toThrow("waiting for input")
+    expect(MacroReplay.stop()).rejects.toThrow("No macro replay is running")
+  })
+})

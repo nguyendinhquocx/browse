@@ -1,0 +1,495 @@
+export * as MacroReplay from "./macro-replay"
+import { isJsonObject, macroUrlMatches, type JsonObject, type MacroRecord, type MacroStep } from "../agent-relay/protocol"
+import { MacroStore } from "./macro-store"
+import { sleep, text, TIMED_OUT, withTimeout } from "./agent-relay/wire"
+
+// [browse-macro] The replay engine (SPEC-2026-12-02, Task 4). Runs a saved macro in a fresh tab, one step at a
+// time, with a durable write-ahead marker in chrome.storage.local (`macroRunState`): before any effect may be
+// dispatched the marker says `dispatch-uncertain`, and only after the step answers does it say `completed`.
+//
+// The promise this makes is NOT exactly-once. It is that replay never blindly re-runs a step whose outcome is
+// unknown. When the MV3 worker dies mid-run, waking up reads the marker: `before-dispatch` — the step never ran,
+// so re-run it; `dispatch-uncertain` — it may have, so the run stops as Interrupted until the user confirms;
+// `completed` — go on with the next step. A marker write that fails means nothing is dispatched: a run whose
+// state can't be persisted must not run at all.
+
+const RUN_STATE_KEY = "macroRunState"
+
+/** How far a step got, as recovery reads it. `before-dispatch` is the only phase that may re-dispatch. */
+type RunPhase = "before-dispatch" | "dispatch-uncertain" | "completed"
+
+/** A step's dispatch error can't be told apart from "the effect happened but the answer was lost", so an
+ * uncertain outcome stops as Interrupted (the user confirms); `failed` is only for outcomes known not to have
+ * happened (element never appeared, restricted page, a marker write refused before the dispatch). */
+type RunStatus = "running" | "waiting-input" | "interrupted" | "complete" | "failed"
+
+/** The durable marker plus the bookkeeping around it (`status`/`reason`/`tabId`/`total`). `phase` is the
+ * write-ahead field recovery judges; the rest only describe the run to the panel and to `macros.run progress`. */
+export type RunState = {
+  readonly runId: string
+  readonly macroId: string
+  readonly stepIndex: number
+  readonly phase: RunPhase
+  readonly startedAt: number
+  readonly status: RunStatus
+  readonly total: number
+  readonly tabId?: number
+  readonly reason?: string
+}
+
+const RUN_PHASES: readonly RunPhase[] = ["before-dispatch", "dispatch-uncertain", "completed"]
+const RUN_STATUSES: readonly RunStatus[] = ["running", "waiting-input", "interrupted", "complete", "failed"]
+/** States a new Run must not start over; the user's Stop clears them. */
+const ACTIVE_STATUSES: readonly RunStatus[] = ["running", "waiting-input", "interrupted"]
+
+/** The content runner may spend its whole element deadline (10 s) waiting; give it room on top. */
+const STEP_TIMEOUT_MS = 15_000
+/** How long a `goto`'s page load may take before the run stops for the user to look at it. */
+const NAVIGATION_LOAD_TIMEOUT_MS = 20_000
+/** The same wait for the macro's start page, before any step has run. */
+const START_LOAD_TIMEOUT_MS = 15_000
+const LOAD_POLL_MS = 100
+
+async function readState(): Promise<RunState | undefined> {
+  const stored = (await chrome.storage.local.get(RUN_STATE_KEY))[RUN_STATE_KEY]
+  if (!isJsonObject(stored)) return undefined
+  if (
+    typeof stored.runId !== "string" ||
+    typeof stored.macroId !== "string" ||
+    typeof stored.stepIndex !== "number" ||
+    typeof stored.startedAt !== "number" ||
+    typeof stored.total !== "number" ||
+    !RUN_PHASES.includes(stored.phase as RunPhase) ||
+    !RUN_STATUSES.includes(stored.status as RunStatus)
+  )
+    return undefined
+  return {
+    runId: stored.runId,
+    macroId: stored.macroId,
+    stepIndex: stored.stepIndex,
+    phase: stored.phase as RunPhase,
+    startedAt: stored.startedAt,
+    status: stored.status as RunStatus,
+    total: stored.total,
+    ...(typeof stored.tabId === "number" ? { tabId: stored.tabId } : {}),
+    ...(typeof stored.reason === "string" ? { reason: stored.reason } : {}),
+  }
+}
+
+/**
+ * One replay drives at a time in this worker: the in-memory session makes `start`/`continue`/recovery refuse a
+ * second driver synchronously (storage alone can't — two racing starts both read "no run" before either writes).
+ * `aborted` stops a run in flight: after `macros.run stop` no further marker is written and no further step is
+ * dispatched, even for the step already under way.
+ */
+type Session = { aborted: boolean }
+let active: { runId: string; session: Session } | undefined
+
+function beginSession(runId: string): Session {
+  if (active) throw new Error(`A macro replay is already being driven here (${active.runId})`)
+  // Set synchronously, before any await: two racing callers must not both pass this line.
+  const session: Session = { aborted: false }
+  active = { runId, session }
+  return session
+}
+
+/** Ends this caller's own session only — a racing caller that lost `beginSession` must not end the winner's. */
+function endOwnSession(session: Session) {
+  if (active?.session === session) active = undefined
+}
+
+function sessionOf(runId: string): Session | undefined {
+  return active?.runId === runId ? active.session : undefined
+}
+
+let lastStorageError = ""
+/** Writes the run state, or reports why it failed — callers decide whether a failed write may precede a dispatch. */
+async function persist(session: Session, state: RunState): Promise<boolean | "aborted"> {
+  if (session.aborted) return "aborted"
+  try {
+    await chrome.storage.local.set({ [RUN_STATE_KEY]: state })
+    return true
+  } catch (error) {
+    lastStorageError = text(error)
+    return false
+  }
+}
+
+async function clearState() {
+  try {
+    await chrome.storage.local.remove(RUN_STATE_KEY)
+  } catch {
+    // A marker that can't be cleared leaves the old run behind; `stop` can be tried again, and recovery judges
+    // a leftover marker exactly as it would have before.
+  }
+}
+
+async function getTab(tabId: number): Promise<chrome.tabs.Tab | undefined> {
+  return await chrome.tabs.get(tabId).catch(() => undefined)
+}
+
+/** Why the tab's page must not be driven, or undefined when replay may dispatch here. */
+async function restrictedReason(url: string): Promise<string | undefined> {
+  const vendor = /^(chrome|edge|brave|opera|vivaldi|devtools|view-source):/i.exec(url)
+  if (vendor) return `replay can't drive the browser's own pages (${vendor[1]}://) — record and replay regular websites`
+  if (url.startsWith("file://")) {
+    const allowed = await chrome.extension?.isAllowedFileSchemeAccess?.().catch(() => false)
+    if (allowed !== true) return `replay can't drive file:// pages until "Allow access to file URLs" is on for this extension`
+  }
+  const scheme = (() => {
+    try {
+      return new URL(url).protocol
+    } catch {
+      return ""
+    }
+  })()
+  if (scheme && scheme !== "http:" && scheme !== "https:" && url !== "about:blank")
+    return `replay can't drive ${scheme.replace(":", "")} pages — only http(s) pages are supported`
+  return undefined
+}
+
+/** Which steps change the page when dispatched; the rest (wait, assert) only look at it. */
+function hasSideEffect(step: MacroStep): boolean {
+  if (step.kind === "wait" || step.kind === "unsupported") return false
+  if (step.kind === "navigation") return step.mode === "goto"
+  return true
+}
+
+/** Steps after which a URL change is the page reacting, not a recorded step: a following `assert` is the
+ * recorded expectation, any other change means the run no longer knows where the page is. */
+const OBSERVES_NAVIGATION: readonly MacroStep["kind"][] = ["click", "fill", "check", "select", "press"]
+
+function originOf(url: string): string | undefined {
+  try {
+    return new URL(url).origin
+  } catch {
+    return undefined
+  }
+}
+
+function waitForTabLoad(tabId: number, timeoutMs: number): Promise<"loaded" | "timeout" | "closed"> {
+  return (async () => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      const tab = await getTab(tabId)
+      if (!tab) return "closed"
+      if (tab.status !== "loading") return "loaded"
+      await sleep(LOAD_POLL_MS)
+    }
+    return "timeout"
+  })()
+}
+
+/** Marks a run terminal (best effort — a failed terminal write leaves the marker recovery already judges). */
+async function finishWith(session: Session, state: RunState, status: RunStatus, reason: string): Promise<RunState> {
+  const next: RunState = { ...state, status, reason }
+  await persist(session, next)
+  return next
+}
+
+/** A terminal verdict reached outside the driving loop (`continue`, recovery): the session ends with it, so the
+ * next Run isn't locked out by a driver that isn't coming back. */
+async function conclude(session: Session, state: RunState, status: RunStatus, reason: string): Promise<RunState> {
+  const next = await finishWith(session, state, status, reason)
+  endOwnSession(session)
+  return next
+}
+
+/**
+ * Drives one step: the write-ahead markers, the dispatch through the content runner, the outcome markers, and
+ * the recorded-redirect check. Returns the next step's index, or "stopped" when the run paused (waiting for
+ * input, terminal, or aborted by `stop`).
+ */
+async function driveStep(entry: RunState, macro: MacroRecord, index: number, session: Session): Promise<number | "stopped"> {
+  const step = macro.steps[index]!
+  // The shape of this step's marker: this step's index, this run's identity, and the caller's phase patch.
+  const mark = (patch: Partial<RunState>): RunState => ({ ...entry, reason: undefined, stepIndex: index, ...patch })
+  const stopAt = async (state: RunState, status: RunStatus, reason: string): Promise<"stopped"> => {
+    await finishWith(session, state, status, reason)
+    return "stopped"
+  }
+
+  // Guard for macros stored before start's own refusal (older builds): fail loudly, never skip silently.
+  if (step.kind === "unsupported")
+    return await stopAt(mark({}), "failed", `Step ${index + 1} can't be replayed: ${step.reason}. Re-record the macro.`)
+
+  // A redacted fill has no recorded value — the user types it on the replay tab; Continue confirms and goes on.
+  if (step.kind === "fill" && step.redacted === true) {
+    await persist(session, mark({ phase: "before-dispatch", status: "waiting-input", reason: `Step ${index + 1}: type the value on the replay tab, then Continue in the panel` }))
+    return "stopped"
+  }
+
+  const tabId = entry.tabId
+  if (tabId === undefined) return await stopAt(mark({}), "interrupted", `Step ${index + 1}: the replay tab is unknown`)
+  const tab = await getTab(tabId)
+  if (!tab) return await stopAt(mark({}), "interrupted", `Step ${index + 1}: the replay tab was closed`)
+  const restricted = await restrictedReason(tab.url ?? "")
+  if (restricted) return await stopAt(mark({}), "failed", `Step ${index + 1}: ${restricted}`)
+  const urlBefore = tab.url ?? ""
+
+  const navigating = step.kind === "navigation" && step.mode === "goto"
+  const sideEffect = hasSideEffect(step)
+
+  // Marker first: a run whose marker write fails dispatches nothing at all.
+  const entered = mark({ phase: "before-dispatch", status: "running" })
+  const enteredWrite = await persist(session, entered)
+  if (enteredWrite === "aborted") return "stopped"
+  if (enteredWrite !== true)
+    return await stopAt(entry, "failed", `Step ${index + 1}: the replay marker could not be saved (${lastStorageError}); nothing was dispatched`)
+  if (sideEffect) {
+    const uncertainWrite = await persist(session, mark({ phase: "dispatch-uncertain", status: "running" }))
+    if (uncertainWrite === "aborted") return "stopped"
+    if (uncertainWrite !== true)
+      return await stopAt(entered, "failed", `Step ${index + 1}: the replay marker could not be saved (${lastStorageError}); nothing was dispatched`)
+    // stop() may have landed while the marker was being written: no dispatch may follow it.
+    if (session.aborted) return "stopped"
+  }
+
+  let response: unknown
+  try {
+    response = await withTimeout(chrome.tabs.sendMessage(tabId, { action: "macro.step", step }), STEP_TIMEOUT_MS)
+  } catch (error) {
+    if (navigating) {
+      // The goto very likely navigated the page away mid-message (killing the runner). Confirm from the tab:
+      // loading, or a changed URL, counts as gone-through; anything else is an outcome we can't know.
+      const after = await getTab(tabId)
+      if (!after) return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: the replay tab was closed while navigating`)
+      if (after.status === "loading" || (after.url ?? "") !== urlBefore)
+        return await finishNavigation(entry, macro, index, tabId, session, urlBefore)
+      return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: the replay tab didn't confirm the navigation (${text(error)})`)
+    }
+    if (sideEffect)
+      // The marker is uncertain and the answer is lost (the page navigated, the runner died): fail safe.
+      return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: the replay tab stopped responding (${text(error)}); the step may have run`)
+    return await stopAt(entered, "failed", `Step ${index + 1} failed: ${text(error)}`)
+  }
+  if (response === TIMED_OUT)
+    return await stopAt(mark(sideEffect ? { phase: "dispatch-uncertain" } : { phase: "before-dispatch" }), "interrupted", `Step ${index + 1}: the replay tab didn't answer within ${STEP_TIMEOUT_MS / 1000}s`)
+  if (!isJsonObject(response) || response.ok !== true) {
+    const why = isJsonObject(response) && typeof response.error === "string" ? response.error : "the page answered nothing usable"
+    // ok:false is the runner's own verdict after finishing its attempt — known not to have worked; anything
+    // else (a garbled answer) leaves the outcome unknown and stops as Interrupted.
+    if (sideEffect && !(isJsonObject(response) && response.ok === false))
+      return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: ${why}`)
+    return await stopAt(entered, "failed", `Step ${index + 1} failed: ${why}`)
+  }
+
+  // The step is known done — say so durably. If this write fails, the marker stays `dispatch-uncertain` and
+  // recovery Interrupts rather than re-running a step whose effect already happened.
+  const completedWrite = await persist(session, mark({ phase: "completed", status: "running" }))
+  if (completedWrite === "aborted") return "stopped"
+  if (completedWrite !== true)
+    return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1} ran, but the replay marker could not be saved (${lastStorageError})`)
+  if (session.aborted) return "stopped"
+
+  if (navigating) return await finishNavigation(entry, macro, index, tabId, session, urlBefore)
+  if (OBSERVES_NAVIGATION.includes(step.kind)) return await checkUnexpectedNavigation(entry, macro, index, tabId, session, urlBefore)
+  return index + 1
+}
+
+/** After a goto's dispatch (answered or confirmed from the tab): mark the step done, wait for the page to
+ * settle, then hand the run to the recorded-redirect check. */
+async function finishNavigation(entry: RunState, macro: MacroRecord, index: number, tabId: number, session: Session, urlBefore: string): Promise<number | "stopped"> {
+  const mark = (patch: Partial<RunState>): RunState => ({ ...entry, reason: undefined, stepIndex: index, ...patch })
+  const write = await persist(session, mark({ phase: "completed", status: "running" }))
+  if (write === "aborted") return "stopped"
+  if (write !== true) {
+    await finishWith(session, mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1} navigated, but the replay marker could not be saved (${lastStorageError})`)
+    return "stopped"
+  }
+  const loaded = await waitForTabLoad(tabId, NAVIGATION_LOAD_TIMEOUT_MS)
+  if (loaded === "closed") {
+    await finishWith(session, mark({ phase: "completed" }), "interrupted", `Step ${index + 1}: the replay tab was closed while navigating`)
+    return "stopped"
+  }
+  if (loaded === "timeout") {
+    await finishWith(session, mark({ phase: "completed" }), "interrupted", `Step ${index + 1}: the page never finished loading after the navigation`)
+    return "stopped"
+  }
+  if (session.aborted) return "stopped"
+  return index + 1
+}
+
+/** After a step that can move the page: a following recorded `assert` that matches consumes itself; any other
+ * URL change means the run no longer knows where the page is. */
+async function checkUnexpectedNavigation(entry: RunState, macro: MacroRecord, index: number, tabId: number, session: Session, urlBefore: string): Promise<number | "stopped"> {
+  const mark = (stepIndex: number, patch: Partial<RunState>): RunState => ({ ...entry, reason: undefined, stepIndex, ...patch })
+  const tab = await getTab(tabId)
+  if (!tab) {
+    // The step itself completed; the tab going away afterwards is what stops the run.
+    await finishWith(session, mark(index, { phase: "completed" }), "interrupted", `Step ${index + 1}: the replay tab was closed`)
+    return "stopped"
+  }
+  const urlAfter = tab.url ?? ""
+  if (urlAfter === urlBefore) return index + 1
+  const next = macro.steps[index + 1]
+  // The recorded redirect: the assert is observational, so even a crash here re-runs it safely.
+  if (next && next.kind === "navigation" && next.mode === "assert" && macroUrlMatches(urlAfter, next.url)) {
+    const beforeWrite = await persist(session, mark(index + 1, { phase: "before-dispatch", status: "running" }))
+    if (beforeWrite === "aborted") return "stopped"
+    if (beforeWrite !== true) {
+      await finishWith(session, mark(index, { phase: "completed" }), "interrupted", `The replay marker could not be saved (${lastStorageError})`)
+      return "stopped"
+    }
+    const doneWrite = await persist(session, mark(index + 1, { phase: "completed", status: "running" }))
+    if (doneWrite === "aborted") return "stopped"
+    if (doneWrite !== true) {
+      await finishWith(session, mark(index + 1, { phase: "before-dispatch" }), "interrupted", `The replay marker could not be saved (${lastStorageError})`)
+      return "stopped"
+    }
+    return index + 2
+  }
+  await finishWith(session, mark(index, { phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: the page navigated unexpectedly to ${urlAfter}`)
+  return "stopped"
+}
+
+async function drive(entry: RunState, macro: MacroRecord, session: Session): Promise<void> {
+  try {
+    // A `completed` marker means this step is done; anything else starts (or re-starts) at the marked step.
+    let index = entry.phase === "completed" ? entry.stepIndex + 1 : entry.stepIndex
+    while (index < macro.steps.length) {
+      if (session.aborted) return
+      const arrived = await driveStep(entry, macro, index, session)
+      if (arrived === "stopped") return
+      index = arrived
+    }
+    // Every step consumed: the run is complete. A crash before this write re-enters at the last `completed`
+    // step, finds no steps left, and completes again.
+    const final: RunState = { ...entry, stepIndex: Math.max(0, macro.steps.length - 1), phase: "completed", status: "complete", reason: undefined }
+    await persist(session, final)
+  } catch (error) {
+    // A bug or an unexpected failure: leave a terminal marker, never a `running` one recovery would re-drive.
+    await persist(session, { ...entry, status: "failed", reason: `Replay stopped unexpectedly: ${text(error)}` })
+  } finally {
+    endOwnSession(session)
+  }
+}
+
+/** Starts a replay of a saved macro in a fresh background tab. Throws (with the reason) when a run is already
+ * active, the macro is missing or not replayable, or the start page refuses to load. */
+export async function start(macroId: string): Promise<RunState> {
+  const existing = await readState()
+  if (existing && ACTIVE_STATUSES.includes(existing.status))
+    throw new Error(
+      `A replay is already ${existing.status === "running" ? "running" : existing.status === "waiting-input" ? "waiting for your input" : "interrupted"} (step ${existing.stepIndex + 1} of ${existing.total}). Stop it first.`,
+    )
+  const macro = await MacroStore.get(macroId)
+  if (!macro) throw new Error(`Macro not found: ${macroId}`)
+  if (macro.steps.length === 0) throw new Error(`Macro “${macro.name}” has no steps to replay`)
+  const stuck = macro.steps.findIndex((step) => step.kind === "unsupported")
+  if (stuck !== -1)
+    throw new Error(
+      `Macro “${macro.name}” can't be replayed: step ${stuck + 1} was not recorded fully (${(macro.steps[stuck] as { reason: string }).reason}). Re-record it.`,
+    )
+
+  const runId = crypto.randomUUID()
+  const session = beginSession(runId)
+  try {
+    const initial: RunState = { runId, macroId, stepIndex: 0, phase: "before-dispatch", startedAt: Date.now(), status: "running", total: macro.steps.length }
+    if ((await persist(session, initial)) !== true)
+      throw new Error(`The replay marker could not be saved (${lastStorageError}); nothing was run`)
+    // The replay tab opens in the background, so Run doesn't steal the user's place; waiting-input tells them
+    // where to type.
+    const tab = await chrome.tabs.create({ url: macro.startUrl, active: false }).catch((error: unknown) => {
+      throw new Error(`Failed to open the replay tab: ${text(error)}`)
+    })
+    if (tab.id === undefined) throw new Error("The opened replay tab has no id")
+    const opened: RunState = { ...initial, tabId: tab.id }
+    if ((await persist(session, opened)) !== true)
+      throw new Error(`The replay marker could not be saved (${lastStorageError}); nothing was run`)
+    const loaded = await waitForTabLoad(tab.id, START_LOAD_TIMEOUT_MS)
+    if (loaded === "closed") throw new Error("The replay tab was closed before the start page loaded")
+    if (loaded === "timeout") throw new Error(`The start page didn't finish loading within ${START_LOAD_TIMEOUT_MS / 1000}s`)
+    void drive(opened, macro, session)
+    return opened
+  } catch (error) {
+    endOwnSession(session)
+    await clearState()
+    throw error
+  }
+}
+
+/** Continues a run paused at a redacted fill: the user typed the value on the replay tab, and this checks the
+ * tab is still the replay's (same origin as the macro's start page) before going on. The fill itself is not
+ * dispatched — the user just did it. */
+export async function continueRun(): Promise<RunState> {
+  const state = await readState()
+  if (!state || state.status !== "waiting-input") throw new Error("No macro replay is waiting for input")
+  const session = beginSession(state.runId)
+  try {
+    const macro = await MacroStore.get(state.macroId)
+    if (!macro) return await conclude(session, state, "interrupted", "The macro was deleted while its replay waited for input")
+    const tab = state.tabId !== undefined ? await getTab(state.tabId) : undefined
+    if (!tab) return await conclude(session, state, "interrupted", "The replay tab was closed while waiting for your input")
+    const expected = originOf(macro.startUrl)
+    const actual = originOf(tab.url ?? "")
+    if (!expected || actual !== expected)
+      return await conclude(session, state, "interrupted", `The replay tab is now on ${actual ?? "an unknown page"}; expected ${expected}`)
+    // The fill was done by hand: the step is done, and the run goes on from the step after it.
+    const resumed: RunState = { ...state, phase: "completed", status: "running", reason: undefined }
+    if ((await persist(session, resumed)) !== true)
+      return await conclude(session, state, "interrupted", `The replay marker could not be saved (${lastStorageError})`)
+    void drive(resumed, macro, session)
+    return resumed
+  } catch (error) {
+    endOwnSession(session)
+    throw error
+  }
+}
+
+/** Stops a run — the deliberate interrupted end: the session aborts (no further dispatch or marker write) and
+ * the marker is cleared, so nothing auto-resumes and a new Run may start. */
+export async function stop(): Promise<JsonObject> {
+  const state = await readState()
+  if (!state) throw new Error("No macro replay is running")
+  const session = sessionOf(state.runId)
+  if (session) session.aborted = true
+  await clearState()
+  return { stopped: true, runId: state.runId, macroId: state.macroId, stepIndex: state.stepIndex, phase: state.phase, total: state.total }
+}
+
+/** The run's current shape for `macros.run progress`; `{ idle: true }` when nothing is running. */
+export async function progress(): Promise<JsonObject> {
+  const state = await readState()
+  if (!state) return { idle: true }
+  return {
+    runId: state.runId,
+    macroId: state.macroId,
+    stepIndex: state.stepIndex,
+    phase: state.phase,
+    total: state.total,
+    status: state.status,
+    ...(state.tabId !== undefined ? { tabId: state.tabId } : {}),
+    ...(state.reason !== undefined ? { reason: state.reason } : {}),
+  }
+}
+
+/**
+ * What the worker does when it wakes up and finds a marker: `before-dispatch` continues at that step (safe — it
+ * never ran), `completed` continues at the next, `dispatch-uncertain` Interrupts (the step may have run), and
+ * `waiting-input` keeps waiting for the panel's Continue. Terminal states are left for the user's Stop.
+ */
+export async function recover(): Promise<void> {
+  const state = await readState()
+  if (!state || state.status !== "running" || active) return
+  const session = beginSession(state.runId)
+  try {
+    const macro = await MacroStore.get(state.macroId)
+    if (!macro) {
+      await conclude(session, state, "interrupted", "The macro was deleted before its replay finished")
+      return
+    }
+    if (state.phase === "dispatch-uncertain") {
+      await conclude(session, state, "interrupted", `Step ${state.stepIndex + 1} was in flight when the worker restarted; the step may have run`)
+      return
+    }
+    void drive(state, macro, session)
+  } catch (error) {
+    endOwnSession(session)
+    await persist(session, { ...state, status: "failed", reason: `Recovery failed: ${text(error)}` }).catch(() => undefined)
+  }
+}
+
+// Recovery runs when the worker first loads — after a browser restart or an MV3 suspend mid-run, waking up reads
+// the marker and either continues safely or marks the run Interrupted for the user.
+void recover().catch(() => undefined)

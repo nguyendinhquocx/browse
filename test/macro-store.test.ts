@@ -239,6 +239,7 @@ describe("macros.* parse skeleton", () => {
 
   test("macros.run actions parse; anything else is refused", () => {
     expect(macroRunActionFromJson({ action: "start" })).toBe("start")
+    expect(macroRunActionFromJson({ action: "continue" })).toBe("continue")
     expect(macroRunActionFromJson({ action: "progress" })).toBe("progress")
     expect(macroRunActionFromJson({ action: "stop" })).toBe("stop")
     expect(() => macroRunActionFromJson({ action: "rewind" })).toThrow("Invalid macros.run action")

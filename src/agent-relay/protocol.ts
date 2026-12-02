@@ -267,13 +267,20 @@ export function macroRecordStatusFromJson(value: unknown): MacroRecordStatus | u
   }
 }
 
-/** Replay lifecycle the extension reports internally (`macros.run`); the run state machine itself is Task 4. */
-export type MacroRunAction = "start" | "progress" | "stop"
+/** Replay lifecycle the extension reports internally (`macros.run`), driven by the run state machine (Task 4):
+ * `continue` confirms a waiting-input step — the user typed the redacted value on the replay tab themselves. */
+export type MacroRunAction = "start" | "continue" | "progress" | "stop"
 
 export function macroRunActionFromJson(params: JsonObject | undefined): MacroRunAction {
   const action = params?.action
-  if (action === "start" || action === "progress" || action === "stop") return action
-  throw new Error("Invalid macros.run action (start, progress or stop)")
+  if (action === "start" || action === "continue" || action === "progress" || action === "stop") return action
+  throw new Error("Invalid macros.run action (start, continue, progress or stop)")
+}
+
+/** Whether `current` satisfies a recorded navigation: the exact URL, or a page under it (prefix), which is what a
+ * redirect recorded as `assert` (or a `wait url` condition) has to land on. */
+export function macroUrlMatches(current: string, expected: string): boolean {
+  return current === expected || current.startsWith(expected)
 }
 
 export function pageStatusFromJson(value: unknown): PageStatus | undefined {
