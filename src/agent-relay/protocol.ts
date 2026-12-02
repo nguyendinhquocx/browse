@@ -110,9 +110,7 @@ export function isJsonObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
-// [browse-macro] Macro record & replay (SPEC-2026-12-02). Placeholder shapes: these fix the contract the store
-// persists and the RPC methods carry, so T2's Rust mapping can be checked against something. Per-kind validation
-// (selector candidate types, checked, redacted, frame provenance) is Task 1b, gated on the approved mapping.
+// [browse-macro] Macro record & replay (SPEC-2026-12-02). Validate stored steps before accepting them.
 
 /** Bumped when a MacroStep field changes meaning; macros stored under an older version are refused. */
 export const macroSchemaVersion = 1
@@ -135,13 +133,74 @@ export type MacroStep =
   | { readonly kind: "press"; readonly key: string; readonly frame: "main" }
   // `waitKind` stands in for the spec's wait `{kind: url|selector}`, which would collide with the step's own
   // discriminator; Task 2's mapping confirms the final field name.
-  | { readonly kind: "wait"; readonly waitKind: "url" | "selector"; readonly value: string; readonly timeoutMs?: number; readonly frame: "main" }
+  | { readonly kind: "wait"; readonly waitKind: "url" | "selector"; readonly value: string; readonly timeoutMs: number; readonly frame: "main" }
   | { readonly kind: "navigation"; readonly mode: "goto" | "assert"; readonly url: string; readonly frame: "main" }
   // A recorded action replay can't represent (an iframe step, an eval with side effects): the macro keeps the
   // step marked and carries `incomplete` so replay fails loudly instead of skipping it silently.
   | { readonly kind: "unsupported"; readonly reason: string; readonly frame: "main" }
 
-const macroStepKinds = ["click", "fill", "check", "select", "press", "wait", "navigation", "unsupported"] as const
+function isHttpUrl(value: unknown): value is string {
+  if (typeof value !== "string" || !value) return false
+  try {
+    const url = new URL(value)
+    return url.protocol === "http:" || url.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
+function validateMacroStep(value: unknown, index: number): asserts value is JsonObject {
+  const fail = (field: string): never => { throw new Error(`Invalid macro: steps[${index}].${field}`) }
+  if (!isJsonObject(value)) return fail("object")
+  if (typeof value.kind !== "string" || !["click", "fill", "check", "select", "press", "wait", "navigation", "unsupported"].includes(value.kind))
+    return fail(`kind (${String(value.kind)})`)
+  if (value.frame !== "main") return fail("frame (main required)")
+  const selectors = () => {
+    if (!Array.isArray(value.selectorCandidates) || value.selectorCandidates.length === 0)
+      return fail("selectorCandidates")
+    let seenCss = false
+    for (const candidate of value.selectorCandidates) {
+      if (!isJsonObject(candidate) || !["css", "role", "text"].includes(candidate.type as string) || typeof candidate.value !== "string")
+        return fail("selectorCandidates")
+      if (candidate.type === "role" && seenCss) return fail("selectorCandidates (role must precede css)")
+      if (candidate.type === "css") seenCss = true
+    }
+  }
+  switch (value.kind) {
+    case "click": selectors(); break
+    case "fill":
+      selectors()
+      if (typeof value.value !== "string") return fail("value")
+      if (value.redacted !== undefined && typeof value.redacted !== "boolean") return fail("redacted")
+      if (value.redacted === true && value.value !== "") return fail("redacted value must be empty")
+      break
+    case "check":
+      selectors()
+      if (typeof value.checked !== "boolean") return fail("checked")
+      break
+    case "select":
+      selectors()
+      if (typeof value.value !== "string") return fail("value")
+      break
+    case "press":
+      if (typeof value.key !== "string") return fail("key")
+      if (value.count !== undefined && value.count !== 1) return fail("count (only one key press)")
+      break
+    case "wait":
+      if (value.waitKind !== "url" && value.waitKind !== "selector") return fail("waitKind")
+      if (typeof value.value !== "string") return fail("value")
+      if (typeof value.timeoutMs !== "number" || !Number.isFinite(value.timeoutMs)) return fail("timeoutMs")
+      break
+    case "navigation":
+      if (value.mode !== "goto" && value.mode !== "assert") return fail("mode")
+      if (!isHttpUrl(value.url)) return fail("url (http/https required)")
+      break
+    case "unsupported":
+      if (typeof value.reason !== "string") return fail("reason")
+      break
+    default: return fail(`kind (${String(value.kind)})`)
+  }
+}
 
 export type MacroRecord = {
   readonly schemaVersion: typeof macroSchemaVersion
@@ -153,7 +212,7 @@ export type MacroRecord = {
   readonly incomplete?: { readonly reasons: string[] }
 }
 
-/** Shape-only check (T1b deepens it per kind): the envelope is right, every step has a known kind. */
+/** Validate the envelope and every recorded step before accepting a macro for storage. */
 export function macroFromJson(value: unknown): MacroRecord {
   if (!isJsonObject(value)) throw new Error("Invalid macro: not an object")
   if (value.schemaVersion !== macroSchemaVersion)
@@ -161,14 +220,9 @@ export function macroFromJson(value: unknown): MacroRecord {
   if (typeof value.id !== "string" || !value.id) throw new Error("Invalid macro: id")
   if (typeof value.name !== "string") throw new Error("Invalid macro: name")
   if (typeof value.createdAt !== "number") throw new Error("Invalid macro: createdAt")
-  if (typeof value.startUrl !== "string") throw new Error("Invalid macro: startUrl")
-  if (
-    !Array.isArray(value.steps) ||
-    value.steps.some(
-      (step) => !isJsonObject(step) || typeof step.kind !== "string" || !(macroStepKinds as readonly string[]).includes(step.kind),
-    )
-  )
-    throw new Error("Invalid macro: steps")
+  if (!isHttpUrl(value.startUrl)) throw new Error("Invalid macro: startUrl (http/https required)")
+  if (!Array.isArray(value.steps)) throw new Error("Invalid macro: steps")
+  value.steps.forEach(validateMacroStep)
   let incomplete: MacroRecord["incomplete"]
   if (value.incomplete !== undefined) {
     if (
@@ -179,6 +233,8 @@ export function macroFromJson(value: unknown): MacroRecord {
       throw new Error("Invalid macro: incomplete")
     incomplete = { reasons: value.incomplete.reasons as unknown as string[] }
   }
+  if (value.steps.some((step) => isJsonObject(step) && step.kind === "unsupported") && !incomplete)
+    throw new Error("Invalid macro: unsupported steps require incomplete")
   return {
     schemaVersion: macroSchemaVersion,
     id: value.id,

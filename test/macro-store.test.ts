@@ -108,6 +108,59 @@ describe("macro store CRUD", () => {
   })
 })
 
+describe("per-kind macro validation", () => {
+  const selectorCandidates = [{ type: "role", value: 'role=button[name="Save"]' }, { type: "css", value: "#save" }]
+  const frame = "main"
+  test("all supported step kinds and incomplete diagnostics survive storage", async () => {
+    await reset()
+    const steps = [
+      { kind: "click", selectorCandidates, frame },
+      { kind: "fill", selectorCandidates, value: "", redacted: true, frame },
+      { kind: "fill", selectorCandidates, value: "hello", frame },
+      { kind: "check", selectorCandidates, checked: false, frame },
+      { kind: "select", selectorCandidates, value: "one", frame },
+      { kind: "press", key: "Enter", frame },
+      { kind: "wait", waitKind: "url", value: "/done", timeoutMs: 3000, frame },
+      { kind: "wait", waitKind: "selector", value: "#done", timeoutMs: 0, frame },
+      { kind: "navigation", mode: "goto", url: "https://example.com/", frame },
+      { kind: "navigation", mode: "assert", url: "http://example.com/done", frame },
+      { kind: "unsupported", reason: "iframe", frame },
+    ]
+    const saved = await MacroStore.save(macro({ steps, incomplete: { reasons: ["iframe"] } }))
+    expect((await MacroStore.get(saved.id))?.steps as unknown).toEqual(steps)
+    expect(saved.incomplete).toEqual({ reasons: ["iframe"] })
+  })
+  test("rejects invalid field shapes and does not write them", async () => {
+    await reset()
+    const invalid = [
+      [{ kind: "click", selectorCandidates: [{ type: "xpath", value: "//a" }], frame }, "selectorCandidates"],
+      [{ kind: "click", selectorCandidates: [...selectorCandidates].reverse(), frame }, "role must precede css"],
+      [{ kind: "click", selectorCandidates: [], frame }, "selectorCandidates"],
+      [{ kind: "click", selectorCandidates, frame: "iframe" }, "frame"],
+      [{ kind: "fill", selectorCandidates, value: "secret", redacted: true, frame }, "redacted value"],
+      [{ kind: "fill", selectorCandidates, value: "", redacted: "true", frame }, "redacted"],
+      [{ kind: "check", selectorCandidates, checked: "true", frame }, "checked"],
+      [{ kind: "select", selectorCandidates, value: ["a", "b"], frame }, "value"],
+      [{ kind: "press", key: ["A", "B"], frame }, "key"],
+      [{ kind: "press", key: "A", count: 2, frame }, "count"],
+      [{ kind: "wait", waitKind: "time", value: "x", timeoutMs: 1, frame }, "waitKind"],
+      [{ kind: "wait", waitKind: "url", value: "x", frame }, "timeoutMs"],
+      [{ kind: "navigation", mode: "goto", url: "javascript:alert(1)", frame }, "url"],
+      [{ kind: "navigation", mode: "jump", url: "https://example.com", frame }, "mode"],
+      [{ kind: "unsupported", reason: "iframe", frame }, "incomplete"],
+      [{ kind: "teleport", frame }, "kind (teleport)"],
+    ] as const
+    for (const [step, message] of invalid) {
+      await expect(MacroStore.save(macro({ steps: [step] }))).rejects.toThrow(message)
+    }
+    for (const startUrl of ["", "javascript:alert(1)", "not a url"]) {
+      await expect(MacroStore.save(macro({ startUrl }))).rejects.toThrow("startUrl")
+    }
+    await expect(MacroStore.save(macro({ schemaVersion: 2 }))).rejects.toThrow("schemaVersion")
+    expect(await MacroStore.list()).toEqual([])
+  })
+})
+
 describe("macro store caps", () => {
   test("the 101st macro is refused; deleting one makes room again", async () => {
     await reset()
