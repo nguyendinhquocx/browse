@@ -2509,3 +2509,190 @@ async fn wildcard_allowlist_blanks_document_from_private_ip_on_network_response(
     .await;
     assert!(relay.st().tabs[&tab].warnings.iter().any(|w| w.contains("private address 127.0.0.1")));
 }
+
+/// [browse-macro][SPIKE] T2 recon (SPEC-2026-12-02-browse-macro): the RecordingTool wrapper captures each
+/// successful semantic action exactly once per lane, and never for a failed action.
+mod spike {
+    use super::*;
+
+    use async_trait::async_trait;
+    use browse_core::{Tool, ToolCallRequest, ToolOutput, ToolSpec};
+
+    use crate::recording_spike::{CaptureLog, RecordingTool};
+
+    /// A stand-in page tool: succeeds, or fails when `fail`, the way a real action can.
+    struct FakeAction {
+        name: &'static str,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl Tool for FakeAction {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: self.name.into(), description: "spike fake".into(), input_schema: json!({}), output_schema: None }
+        }
+
+        async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+            if self.fail {
+                anyhow::bail!("fake failure");
+            }
+            if args["returnError"].as_bool() == Some(true) {
+                return Ok(ToolOutput::error("fake tool-level error"));
+            }
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+
+    /// A harness whose tool set is the spike's wrapped fakes, assembled the way browse/src/relay.rs::local_tools
+    /// does: wrap the action tools once, then build the actual QuickJS execute tool from those same Arcs.
+    async fn spike_harness() -> (Harness, CaptureLog, mpsc::UnboundedSender<Value>) {
+        let log = CaptureLog::default();
+        let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-spike-{}", browse_core::rand::random_hex(6))));
+        let actions: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(FakeAction { name: "navigate", fail: false }),
+            Arc::new(FakeAction { name: "click", fail: false }),
+            Arc::new(FakeAction { name: "fill", fail: true }),
+            Arc::new(FakeAction { name: "eval", fail: false }),
+        ];
+        let wrapped = RecordingTool::wrap_all(actions, &log);
+        let execute = browse_script::tools(&wrapped);
+        let mut tools = wrapped;
+        tools.extend(execute);
+        let options = ServeOptions { port: Some(0), paths: paths.clone(), version: "0.0.0-test".into(), ..ServeOptions::default() };
+        let handle = start(options, tools).await.unwrap();
+        let profile = format!("profile-spike-{}", browse_core::rand::random_hex(4));
+        let socket = pair_with_token(handle.port(), &paths, &profile).await;
+        let (_seen, events) = fake_extension(socket, 710);
+        events.send(json!({ "method": "ready" })).unwrap();
+        let relay = handle.relay.clone();
+        eventually("the spike fake browser to connect", || relay.st().connected()).await;
+        ((Harness { handle, paths }), log, events)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spike_a_plain_action_is_captured_exactly_once() {
+        let (h, log, _events) = spike_harness().await;
+        let relay = h.handle.relay.clone();
+        let request = ToolCallRequest { name: "navigate".into(), arguments: json!({ "url": "https://example.com/" }) };
+        let output = crate::serve::call_tool(&relay, request, None).await.unwrap();
+        assert!(!output.is_error);
+        assert_eq!(log.count("navigate"), 1, "a plain (MCP) action is captured exactly once");
+        assert_eq!(log.snapshot().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spike_an_action_inside_execute_is_captured_exactly_once() {
+        let (h, log, _events) = spike_harness().await;
+        let relay = h.handle.relay.clone();
+        let browser = h.handle.browser();
+        let info = browser.open_tab(None, &TabOptions::default()).await.unwrap();
+        let request = ToolCallRequest {
+            name: "execute".into(),
+            arguments: json!({ "code": "await page.click('button'); return 'clicked'", "tab": info.tab }),
+        };
+        let output = crate::serve::call_tool(&relay, request, None).await.unwrap();
+        assert!(!output.is_error, "{}", tool_text(&output));
+        assert_eq!(log.count("click"), 1, "the inner action is captured exactly once through the shared wrapped Arc");
+        assert_eq!(log.count("execute"), 0, "execute itself is not a captured action");
+        assert_eq!(log.snapshot().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spike_a_failing_action_is_never_captured() {
+        let (h, log, _events) = spike_harness().await;
+        let relay = h.handle.relay.clone();
+        let request = ToolCallRequest { name: "fill".into(), arguments: json!({ "selector": "#q", "value": "x" }) };
+        let output = crate::serve::call_tool(&relay, request, None).await.unwrap();
+        assert!(output.is_error, "the fake failure surfaces as an error output");
+        assert_eq!(log.snapshot().len(), 0, "a failed action never appends");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spike_an_http_action_is_captured_exactly_once() {
+        let (h, log, _events) = spike_harness().await;
+        let port = h.handle.port();
+        let token = h.handle.token().to_string();
+        let (status, listed) = http(port, "POST", "/tools/call", Some(&token), Some(json!({ "name": "navigate", "arguments": { "url": "https://example.com/" } }))).await;
+        assert_eq!(status, 200);
+        assert!(listed.get("isError").is_none(), "{listed}");
+        assert_eq!(log.count("navigate"), 1, "the MCP proxy's POST /tools/call lane is captured exactly once");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spike_tool_output_error_is_not_captured_and_eval_marks_incomplete() {
+        let (h, log, _events) = spike_harness().await;
+        let relay = h.handle.relay.clone();
+        let error = crate::serve::call_tool(
+            &relay,
+            ToolCallRequest { name: "click".into(), arguments: json!({ "returnError": true }) },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(error.is_error);
+        assert_eq!(log.count("click"), 0, "a successful Rust result with is_error set is still not a successful action capture");
+
+        let eval = crate::serve::call_tool(
+            &relay,
+            ToolCallRequest { name: "eval".into(), arguments: json!({ "expression": "document.body.remove()" }) },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!eval.is_error);
+        assert_eq!(log.count("eval"), 0, "eval is not represented as a replayable step");
+        assert_eq!(log.incomplete_reasons(), ["eval may have side effects and cannot be represented by the macro step schema"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn demonstrate_tool_returns_code_derived_main_frame_navigation_json() {
+        let (h, _seen, events) = connected("profile-t2-demonstrate-harness", 710).await;
+        let relay = h.handle.relay.clone();
+        let opened = tool(&relay, "tabs", json!({ "action": "new", "id": "t2demo-harness" })).await;
+        assert!(!opened.is_error, "{}", tool_text(&opened));
+        let tab = text(&serde_json::to_value(opened).unwrap())["tab"].as_i64().unwrap();
+
+        // Seed the fake extension's page state so demonstrate can identify a main frame without a real browser.
+        // Create the CDP page driver first; otherwise the initial fake frame event precedes its event pump.
+        let driver = h.handle.browser().tab_driver(tab).await.unwrap();
+        let mut page_events = driver.events();
+        events.send(json!({ "method": "debugger.event", "params": { "tabId": tab, "method": "Page.frameNavigated", "params": { "frame": { "id": format!("T{tab}"), "url": "https://books.toscrape.com/" } } } })).unwrap();
+        eventually("the initial main-frame URL", || relay.st().tabs.get(&tab).is_some_and(|entry| entry.url == "https://books.toscrape.com/")).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(page_events.recv().await, Ok(browse_core::PageEvent::Committed { url, .. }) if url == "https://books.toscrape.com/") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the page driver publishes the seeded main-frame navigation");
+
+        let waiting = {
+            let relay = relay.clone();
+            tokio::spawn(async move { tool(&relay, "demonstrate", json!({ "message": "Record the books flow", "tab": tab, "timeoutSeconds": 15 })).await })
+        };
+        eventually("the demonstrate handoff", || relay.st().handoffs.contains_key(&tab)).await;
+        events.send(json!({ "method": "debugger.event", "params": { "tabId": tab, "method": "Page.frameNavigated", "params": { "frame": { "id": format!("T{tab}"), "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html" } } } })).unwrap();
+        eventually("the demonstrated main-frame URL", || relay.st().tabs.get(&tab).is_some_and(|entry| entry.url.ends_with("travel_2/index.html"))).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(page_events.recv().await, Ok(browse_core::PageEvent::Committed { url, .. }) if url.ends_with("travel_2/index.html")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the page driver publishes the main-frame navigation before the handoff completes");
+        relay.finish_handoff(tab, "continued");
+
+        let output = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+        assert!(!output.is_error, "{}", tool_text(&output));
+        let demonstrated = text(&serde_json::to_value(output).unwrap());
+        println!("DEMONSTRATE_HARNESS_JSON={demonstrated}");
+        assert_eq!(demonstrated["outcome"], "continued");
+        assert_eq!(demonstrated["startedUrl"], "https://books.toscrape.com/");
+        assert_eq!(demonstrated["steps"], json!([{ "kind": "navigation", "url": "https://books.toscrape.com/catalogue/category/books/travel_2/index.html" }]));
+        assert_eq!(demonstrated["endedUrl"], "https://books.toscrape.com/catalogue/category/books/travel_2/index.html");
+    }
+}

@@ -13,6 +13,7 @@ pub mod pairing;
 pub mod paths;
 pub mod port;
 pub mod protocol;
+pub mod recording_spike;
 pub mod registry;
 pub mod secrets;
 pub mod settings;

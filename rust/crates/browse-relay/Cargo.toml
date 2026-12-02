@@ -32,4 +32,5 @@ signal-hook-registry = "1"
 
 [dev-dependencies]
 browse-page.workspace = true
+browse-script.workspace = true
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake", "connect"] }

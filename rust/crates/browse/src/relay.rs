@@ -374,6 +374,11 @@ pub fn local_tools() -> Vec<std::sync::Arc<dyn browse_core::Tool>> {
     let mut tools = browse_relay::tools();
     tools.extend(browse_page::tools());
     tools.extend(browse_capture::tools());
+    // [browse-macro][SPIKE] T2 recon: wrap once here, before browse_script::tools clones the same Arcs into the
+    // execute tool's map, so both the relay dispatch and execute scripts capture each action exactly once. The
+    // CaptureLog is a stand-in for the T3 record session and nothing reads it in this spike.
+    let log = browse_relay::recording_spike::CaptureLog::default();
+    tools = browse_relay::recording_spike::RecordingTool::wrap_all(tools, &log);
     let execute = browse_script::tools(&tools);
     tools.extend(execute);
     tools
