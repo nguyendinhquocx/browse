@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::browser::RelayBrowser;
 use crate::relay::Relay;
+use crate::rlog;
 
 const INSTALL: &str = r#"(recorderId, frameKind) => {
   const world = globalThis;
@@ -86,8 +87,9 @@ const INSTALL: &str = r#"(recorderId, frameKind) => {
     return undefined;
   };
   const onClick = (event) => {
+    if (event.button !== undefined && event.button !== 0) return;
     const target = event.composedPath().find((c) => c instanceof Element);
-    const actionable = target?.closest("button, a[href], summary, [role='button'], [role='link'], [role='tab'], [role='menuitem']");
+    const actionable = target?.closest("button, a[href], summary, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [role='row'], tr");
     if (!actionable) return;
     const role = roleFor(actionable);
     const name = nameFor(actionable);
@@ -116,6 +118,10 @@ const INSTALL: &str = r#"(recorderId, frameKind) => {
       send({ kind: "select", selector: cssPath(element), value: element.value, ...(unsupported ? { unsupported } : {}) });
     } else onInput(event);
   };
+  // Real presses can navigate before the click event completes — a handler that unloads or replaces the document
+  // during the press drops the in-flight click recording entirely. Capturing at pointerdown (primary button only;
+  // the relay merges the duplicate once the click event repeats it) records the press before anything moves.
+  document.addEventListener("pointerdown", onClick, true);
   document.addEventListener("click", onClick, true);
   document.addEventListener("input", onInput, true);
   document.addEventListener("change", onChange, true);
@@ -138,6 +144,7 @@ const INSTALL: &str = r#"(recorderId, frameKind) => {
     });
   }
   const cleanup = () => {
+    document.removeEventListener("pointerdown", onClick, true);
     document.removeEventListener("click", onClick, true);
     document.removeEventListener("input", onInput, true);
     document.removeEventListener("change", onChange, true);
@@ -169,14 +176,20 @@ pub(crate) fn frame_kind(frame: &FrameId, main_frame: Option<&FrameId>) -> &'sta
 
 fn append_step(steps: &mut Vec<Value>, next: Value) {
     if let Some(previous) = steps.last_mut() {
+        // Fills merge (the last value wins) and identical consecutive clicks collapse: the recorder captures the
+        // press at pointerdown and again at the click event, and the pair is one user action.
         if next["kind"] == "fill" && previous["kind"] == "fill" && previous["selector"] == next["selector"] {
             *previous = next;
+            return;
+        }
+        if next["kind"] == "click" && previous["kind"] == "click" && previous["selector"] == next["selector"] {
             return;
         }
         if next["kind"] == "navigation" && previous["kind"] == "navigation" && previous["url"] == next["url"] {
             return;
         }
     }
+    rlog!("macro.step.recorded", kind = next["kind"].as_str().unwrap_or("?"));
     steps.push(next);
 }
 
@@ -219,6 +232,7 @@ impl Recorder {
         let expr = format!("({INSTALL})({}, {})", json!(self.id), json!(frame_kind));
         let opts = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
         if self.driver.evaluate(&realm, &expr, opts).await.is_err() {
+            rlog!("macro.install.failed", frame_kind = frame_kind);
             return;
         }
         self.frames.lock().unwrap().insert(frame);
@@ -228,9 +242,14 @@ impl Recorder {
             loop {
                 let take = format!("({TAKE})({}, 15000)", json!(recorder.id));
                 let Ok(Ok(Evaluated::Json(value))) = recorder.driver.evaluate(&realm, &take, take_opts).await else {
+                    rlog!("macro.pump.exit", reason = "take evaluate failed");
                     return;
                 };
-                let Some(steps) = value.as_array() else { return };
+                let Some(steps) = value.as_array() else {
+                    rlog!("macro.pump.exit", reason = "take returned null");
+                    return;
+                };
+                rlog!("macro.pump.took", count = steps.len());
                 let mut recorded = recorder.steps.lock().unwrap();
                 for step in steps.iter().filter(|s| valid_step(s)) {
                     append_step(&mut recorded, step.clone());
@@ -282,6 +301,7 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
                     continue;
                 };
                 let already_installed = recorder.frames.lock().unwrap().contains(&frame);
+                rlog!("macro.committed", frame_kind = frame_kind(&frame, main_frame.as_ref()), reinstall = already_installed);
                 if main_frame.as_ref() == Some(&frame) && !already_installed {
                     // A frame that never had a demonstration world can't recover steps from sessionStorage, so the
                     // relay records this navigation itself. A reinstalling main frame recovers its buffered steps
