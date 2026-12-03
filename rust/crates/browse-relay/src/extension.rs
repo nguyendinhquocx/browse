@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::link::Link;
 use crate::protocol::EVENT_METHODS;
@@ -12,6 +12,14 @@ use crate::rlog;
 pub fn handle(relay: &Arc<Relay>, link: &Arc<Link>, text: &str) {
     let Ok(mut message) = serde_json::from_str::<Value>(text) else { return };
     if !message.is_object() {
+        return;
+    }
+    // [browse-macro] Reply to the extension's reconnect probe on the same WebSocket link.
+    if message["method"] == "macros.status" && message.get("id").is_some_and(Value::is_number) {
+        if link.accepts_commands() {
+            link.note_reply();
+            link.send_raw(&json!({ "id": message["id"], "result": crate::macros::status_for_relay(relay) }));
+        }
         return;
     }
     if message.get("id").is_some_and(Value::is_number) && message.get("method").is_none() {

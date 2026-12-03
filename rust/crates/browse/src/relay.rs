@@ -374,6 +374,9 @@ pub fn local_tools() -> Vec<std::sync::Arc<dyn browse_core::Tool>> {
     let mut tools = browse_relay::tools();
     tools.extend(browse_page::tools());
     tools.extend(browse_capture::tools());
+    // [browse-macro] Wrap once here, before browse_script::tools clones the same Arcs into the execute tool's map,
+    // so both the relay dispatch and execute scripts capture each action exactly once into the record session.
+    tools = browse_relay::macros::RecordingTool::wrap_all(tools, &browse_relay::macros::recording());
     let execute = browse_script::tools(&tools);
     tools.extend(execute);
     tools

@@ -8,6 +8,8 @@ use async_trait::async_trait;
 use browse_core::{TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
+use crate::macros::{self, CandidateKind, MacroStep, SelectorCandidate, SessionState};
+use crate::protocol::CAPABILITY_MACROS;
 use crate::relay::{Owner, Relay};
 use crate::serve::RELAY;
 
@@ -329,6 +331,186 @@ impl Tool for DemonstrateTool {
     }
 }
 
+// [browse-macro] Macro commands are extension-backed: the durable macroStore lives in chrome.storage.local,
+// never in this Rust relay. Every operation checks the selected tab/browser's link capability before RPC.
+struct MacrosTool;
+
+fn macros_schema() -> Value {
+    object(json!({
+        "action": { "type": "string", "enum": ["save", "list", "get", "delete", "record-on", "record-off", "status"] },
+        "id": { "type": "string", "description": "Macro id for get/delete; save may omit it because the relay generates a UUID." },
+        "name": { "type": "string", "description": "save: name shown in the extension panel." },
+        "startUrl": { "type": "string", "description": "save: URL where replay begins; source B defaults to the recording session's start URL." },
+        "startedUrl": { "type": "string", "description": "Alias for `startUrl` when passing raw `demonstrate` output." },
+        "steps": { "type": "array", "description": "save: versioned MacroStep list, or raw `demonstrate` output steps." },
+        "tab": browse_core::tab_schema(),
+        "browser": { "type": "string", "description": "Optional browser id/name for list/get/delete/save when no tab is available." },
+    }), &[])
+}
+
+fn valid_start_url(value: &str) -> anyhow::Result<String> {
+    let parsed = url::Url::parse(value).map_err(|_| anyhow!("startUrl must be an absolute, valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https" | "file" | "about") {
+        bail!("startUrl scheme {} is not supported; use http, https, file or about", parsed.scheme());
+    }
+    Ok(parsed.to_string())
+}
+
+fn uuid() -> String {
+    let mut chars: Vec<char> = browse_core::rand::random_hex(16).chars().collect();
+    chars[12] = '4'; chars[16] = '8';
+    let hex: String = chars.into_iter().collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+fn target_link(relay: &Arc<Relay>, args: &Value, session: Option<&macros::Session>) -> anyhow::Result<Arc<crate::link::Link>> {
+    let link = if args.get("tab").is_some_and(|tab| !tab.is_null()) {
+        let tab = browse_core::require_tab(args)?;
+        relay.st().browser_tab(tab).map(|(link, _)| link).ok_or_else(|| anyhow!("The destination tab is not connected through the browse extension"))?
+    } else {
+        let st = relay.st();
+        let named = args["browser"].as_str().or_else(|| session.map(|s| s.browser_id.as_str()));
+        if let Some(name) = named { st.link_by_name(name).ok_or_else(|| anyhow!("No connected browse extension matches browser {name:?}"))? }
+        else { st.default_link().ok_or_else(|| anyhow!("The browse extension is not connected; pass a destination tab or browser"))? }
+    };
+    if !link.supports(CAPABILITY_MACROS) {
+        bail!("extension does not support macros; update the browse extension and reconnect it");
+    }
+    Ok(link)
+}
+
+fn demo_candidates(step: &Value) -> anyhow::Result<Vec<SelectorCandidate>> {
+    let selector = step["selector"].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| anyhow!("demonstrate step needs a stable CSS selector"))?;
+    let mut candidates = Vec::new();
+    if let (Some(role), Some(name)) = (step["role"].as_str(), step["name"].as_str()) {
+        let quoted = serde_json::to_string(name)?;
+        candidates.push(SelectorCandidate { kind: CandidateKind::Role, value: format!("role={role}[name={quoted}]") });
+    }
+    candidates.push(SelectorCandidate { kind: CandidateKind::Css, value: selector.into() });
+    Ok(candidates)
+}
+
+/// The `demonstrate` recorder emits raw steps rather than MacroStep JSON; transform only facts present in that
+/// output. A navigation observed after a demo action is an assertion, never an independent goto.
+fn demonstrate_step(step: &Value) -> anyhow::Result<MacroStep> {
+    if step["frame"].as_str() != Some("main") { bail!("demonstrate step is from an iframe or has no frame provenance; iframe action is not replayable in MVP"); }
+    if let Some(reason) = step["unsupported"].as_str() { bail!("demonstrate step unsupported: {reason}"); }
+    let frame = "main".to_string();
+    match step["kind"].as_str() {
+        Some("click") => Ok(MacroStep::Click { selector_candidates: demo_candidates(step)?, frame }),
+        Some("fill") => {
+            let value = step["value"].as_str().ok_or_else(|| anyhow!("demonstrate fill needs a string value"))?.to_string();
+            let redacted = step["redacted"].as_bool();
+            if redacted == Some(true) && !value.is_empty() { bail!("redacted fill must keep an empty value"); }
+            Ok(MacroStep::Fill { selector_candidates: demo_candidates(step)?, value, redacted, frame })
+        }
+        Some("check") => Ok(MacroStep::Check { selector_candidates: demo_candidates(step)?, checked: step["checked"].as_bool().ok_or_else(|| anyhow!("demonstrate check needs checked boolean"))?, frame }),
+        Some("select") => Ok(MacroStep::Select { selector_candidates: demo_candidates(step)?, value: step["value"].as_str().ok_or_else(|| anyhow!("demonstrate select needs a value"))?.into(), frame }),
+        Some("navigation") => Ok(MacroStep::Navigation { mode:"assert".into(), url:step["url"].as_str().ok_or_else(|| anyhow!("demonstrate navigation needs a URL"))?.into(), frame }),
+        Some(kind) => bail!("demonstrate step kind {kind:?} is not supported"),
+        None => bail!("demonstrate step needs kind"),
+    }
+}
+
+fn parse_saved_steps(values: &[Value]) -> anyhow::Result<(Vec<MacroStep>, Vec<String>)> {
+    let mut steps = Vec::new();
+    let mut incomplete = Vec::new();
+    for value in values {
+        let raw_demo = value.get("selector").is_some() || (value["kind"] == "navigation" && value.get("mode").is_none()) || value.get("unsupported").is_some();
+        let mapped = if raw_demo { demonstrate_step(value) } else { MacroStep::from_json(value).map_err(anyhow::Error::msg) };
+        match mapped {
+            Ok(step) => steps.push(step),
+            Err(error) if raw_demo && (error.to_string().contains("iframe") || error.to_string().contains("unsupported")) => incomplete.push(error.to_string()),
+            Err(error) => return Err(error),
+        }
+    }
+    if steps.is_empty() { bail!("a macro needs at least one replayable step"); }
+    Ok((steps, incomplete))
+}
+
+fn tool_json(value: Value) -> ToolOutput { ToolOutput::text(value.to_string()) }
+
+#[async_trait]
+impl Tool for MacrosTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "macros".into(),
+            description: "Record, save and manage browser macros. `record-on` captures successful semantic actions in this relay; `save` sends the validated macro to the selected extension's local storage. Demonstrate steps can also be passed to save. Macros contain sensitive values unless the source marked a password fill redacted; review before saving.".into(),
+            input_schema: macros_schema(),
+            output_schema: None,
+        }
+    }
+
+    async fn call(&self, _ctx: ToolContext, args: Value) -> anyhow::Result<ToolOutput> {
+        let relay = relay()?;
+        let store = macros::recording();
+        let action = string(&args, "action").unwrap_or_else(|| "status".into());
+        match action.as_str() {
+            "record-on" => {
+                let tab = browse_core::require_tab(&args)?;
+                let st = relay.st();
+                let (link, _) = st.browser_tab(tab).ok_or_else(|| anyhow!("The selected tab is not connected through the browse extension"))?;
+                if !link.supports(CAPABILITY_MACROS) { bail!("extension does not support macros; update the browse extension and reconnect it"); }
+                let tab_info = st.tabs.get(&tab).ok_or_else(|| anyhow!("The selected tab is no longer available"))?;
+                let start_url = valid_start_url(&tab_info.url)?;
+                drop(st);
+                if let Some(previous) = store.current() {
+                    if previous.state() == SessionState::Active { bail!("a macro recording session is already active; call record-off before starting another"); }
+                    if previous.step_count() > 0 { bail!("the previous recording has unsaved steps; save it before starting a new session"); }
+                }
+                let (session, _) = store.begin(&relay.instance_id, &link.id, &start_url);
+                Ok(tool_json(json!({"relayInstanceId":session.relay_instance_id,"sessionId":session.session_id,"browserId":session.browser_id,"state":"active","startUrl":session.start_url,"stepCount":0})))
+            }
+            "record-off" => {
+                let session = store.current().ok_or_else(|| anyhow!("there is no macro recording session to stop"))?;
+                let (step_count, incomplete_count) = session.stop().await;
+                Ok(tool_json(json!({"relayInstanceId":session.relay_instance_id,"sessionId":session.session_id,"state":"stopped","stepCount":step_count,"incompleteCount":incomplete_count})))
+            }
+            "status" => Ok(tool_json(macros::status_for_relay(&relay))),
+            "save" => {
+                let session = store.current();
+                let source_b = args.get("steps").is_none() || args["steps"].is_null();
+                let (steps, mut incomplete) = if source_b {
+                    let session = session.as_ref().ok_or_else(|| anyhow!("no recording session exists; pass demonstrate steps to save a source-A macro"))?;
+                    (session.snapshot_steps(), session.snapshot_incomplete())
+                } else {
+                    let values = args["steps"].as_array().ok_or_else(|| anyhow!("steps must be an array"))?;
+                    parse_saved_steps(values)?
+                };
+                if steps.is_empty() { bail!("a macro needs at least one replayable step"); }
+                let name = string(&args, "name").ok_or_else(|| anyhow!("save needs a non-empty name"))?;
+                let start_url = args["startUrl"].as_str().or(args["startedUrl"].as_str()).or_else(|| session.as_ref().filter(|_| source_b).map(|s| s.start_url.as_str())).ok_or_else(|| anyhow!("save needs startUrl (or startedUrl from demonstrate)"))?;
+                let start_url = valid_start_url(start_url)?;
+                let link = target_link(&relay, &args, session.as_deref())?;
+                let macro_id = string(&args, "id").unwrap_or_else(uuid);
+                let step_values: Vec<Value> = steps.iter().map(MacroStep::to_json).collect();
+                let mut record = json!({"schemaVersion":macros::SCHEMA_VERSION,"id":macro_id,"name":name,"createdAt":browse_core::time::now_iso(),"startUrl":start_url,"steps":step_values});
+                if source_b && let Some(session) = session.as_ref() { incomplete.extend(session.snapshot_incomplete()); }
+                incomplete.sort(); incomplete.dedup();
+                if !incomplete.is_empty() { record["incomplete"] = json!({"reasons":incomplete}); }
+                let response = relay.ext_link(&link, "macros.save", json!({"macro":record})).await.map_err(|error| anyhow!("could not save macro in extension storage: {error}"))?;
+                let mut output = if response.is_object() { response } else { json!({"result":response}) };
+                if source_b && steps.iter().any(|step| matches!(step, MacroStep::Fill { redacted: None | Some(false), .. })) {
+                    output["warning"] = json!("This recording contains non-redacted form values. Review the macro before keeping or sharing it.");
+                }
+                Ok(tool_json(output))
+            }
+            "list" | "get" | "delete" => {
+                let session = store.current();
+                let link = target_link(&relay, &args, session.as_deref())?;
+                let method = match action.as_str() { "list" => "macros.list", "get" => "macros.get", _ => "macros.delete" };
+                let params = if action == "list" { Value::Null } else {
+                    let id = string(&args, "id").ok_or_else(|| anyhow!("{action} needs a macro id"))?;
+                    json!({"id":id})
+                };
+                let response = relay.ext_link(&link, method, params).await.map_err(|error| anyhow!("extension macro command failed: {error}"))?;
+                Ok(tool_json(response))
+            }
+            _ => bail!("action must be save, list, get, delete, record-on, record-off or status"),
+        }
+    }
+}
+
 struct StatusTool;
 
 #[async_trait]
@@ -434,6 +616,7 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(TabsTool),
         Arc::new(HandoffTool),
         Arc::new(DemonstrateTool),
+        Arc::new(MacrosTool),
         Arc::new(SettingsTool),
     ]
 }

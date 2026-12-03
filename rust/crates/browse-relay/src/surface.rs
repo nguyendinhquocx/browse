@@ -7,8 +7,9 @@ use browse_core::ToolSpec;
 const INSTRUCTIONS: &str = include_str!("instructions.md");
 const EXECUTE_INSTRUCTIONS: &str = include_str!("instructions-execute.md");
 const EXECUTE: &str = "execute";
+// [browse-macro] Macro management is safe in execute clients and carries its own explicit browser target.
 /// What clients without a code mode see: `execute` for the browser work, and the tools to look around and clean up.
-const EXECUTE_SURFACE: &[&str] = &[EXECUTE, "status", "tabs"];
+const EXECUTE_SURFACE: &[&str] = &[EXECUTE, "status", "tabs", "macros"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Surface {
@@ -80,14 +81,14 @@ mod tests {
         assert_eq!(choose(None, ""), Surface::Execute);
         assert_eq!(choose(Some("all"), "opencode"), Surface::All);
         assert_eq!(choose(Some("EXECUTE"), "opencode"), Surface::Execute);
-        let all = || ["status", "tabs", "navigate", "click", "execute", "settings"].map(spec).to_vec();
+        let all = || ["status", "tabs", "navigate", "click", "execute", "settings", "macros"].map(spec).to_vec();
         let names = |list: Vec<ToolSpec>| list.into_iter().map(|s| s.name).collect::<Vec<_>>();
         if std::env::var_os("OPENCODE_BROWSER_TOOLS").is_none() {
-            assert_eq!(names(tools(Some("opencode"), all())), ["status", "tabs", "navigate", "click", "settings"]);
-            assert_eq!(names(tools(Some("claude-code"), all())), ["execute", "status", "tabs"]);
+            assert_eq!(names(tools(Some("opencode"), all())), ["status", "tabs", "navigate", "click", "settings", "macros"]);
+            assert_eq!(names(tools(Some("claude-code"), all())), ["execute", "status", "tabs", "macros"]);
             assert!(instructions("opencode").contains("navigate"));
             assert!(instructions("cursor").contains("execute"));
         }
-        assert_eq!(names(tools(None, all())).len(), 6, "the CLI sees every tool");
+        assert_eq!(names(tools(None, all())).len(), 7, "the CLI sees every tool");
     }
 }

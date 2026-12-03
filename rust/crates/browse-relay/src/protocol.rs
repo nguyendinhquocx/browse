@@ -20,6 +20,8 @@ pub const CAPABILITY_TAB_RELEASE: &str = "tab-release";
 /// The extension places a new tab by `newWindow`, `beside` and `follow`, and answers `tabs.windows`.
 pub const CAPABILITY_TAB_WINDOWS: &str = "tab-windows";
 pub const CAPABILITY_KEEP_OPEN: &str = "keep-open";
+// [browse-macro] Stored separately so older extensions fail closed before Rust attempts the macros RPC.
+pub const CAPABILITY_MACROS: &str = "macros";
 pub const PAIRING_SCHEME: &str = "opencode-browser-pairing-v3";
 
 /// The extension version that started handling keep-open without announcing it: 0.1.2 through 0.1.5 handle
@@ -69,6 +71,8 @@ pub const EVENT_METHODS: &[&str] = &[
     "log",
     "pageStatus.requested",
     "settings",
+    // [browse-macro] Extension queries this on reconnect to distinguish active/disconnected/lost recordings.
+    "macros.status",
 ];
 
 /// Whether an open `/version` reply is a browse relay's, of this build or the TypeScript one: every browse relay sends

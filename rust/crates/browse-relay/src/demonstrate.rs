@@ -12,12 +12,14 @@ use serde_json::{Value, json};
 use crate::browser::RelayBrowser;
 use crate::relay::Relay;
 
-const INSTALL: &str = r#"(recorderId) => {
+const INSTALL: &str = r#"(recorderId, frameKind) => {
   const world = globalThis;
   if (world.__browseDemonstration?.id === recorderId) return;
   world.__browseDemonstration?.cleanup();
   const steps = [];
-  const send = (step) => { steps.push(step); world.__browseDemonstration?.wake?.(); };
+  // [browse-macro] Every step carries the frame it happened in ("main" | "iframe"), decided once at install time;
+  // the macro mapper keeps only main-frame steps, so an iframe step can never be replayed against the main frame.
+  const send = (step) => { steps.push({ ...step, frame: frameKind }); world.__browseDemonstration?.wake?.(); };
   const cssPath = (element) => {
     const id = element.getAttribute("id");
     if (id) return `#${CSS.escape(id)}`;
@@ -79,7 +81,9 @@ const INSTALL: &str = r#"(recorderId) => {
     if (element instanceof HTMLInputElement && (element.type === "checkbox" || element.type === "radio")) {
       send({ kind: "check", selector: cssPath(element), checked: element.checked });
     } else if (element instanceof HTMLSelectElement) {
-      send({ kind: "select", selector: cssPath(element), value: element.value });
+      // [browse-macro] Spec Decision 2: a multiple select can't replay in MVP — flagged here, dropped by the mapper.
+      const unsupported = element.multiple ? "select multiple is not replayable in MVP" : undefined;
+      send({ kind: "select", selector: cssPath(element), value: element.value, ...(unsupported ? { unsupported } : {}) });
     } else onInput(event);
   };
   document.addEventListener("click", onClick, true);
@@ -106,6 +110,12 @@ const TAKE: &str = r#"(recorderId, waitMs) => {
 }"#;
 
 const REMOVE: &str = r#"(recorderId) => { const state = globalThis.__browseDemonstration; if (state?.id === recorderId) state.cleanup(); }"#;
+
+/// The recorder's source frame is determined once from the browser's frame tree. Never infer iframe as main from a
+/// selector that happens to match in the top document.
+pub(crate) fn frame_kind(frame: &FrameId, main_frame: Option<&FrameId>) -> &'static str {
+    if main_frame == Some(frame) { "main" } else { "iframe" }
+}
 
 fn append_step(steps: &mut Vec<Value>, next: Value) {
     if let Some(previous) = steps.last_mut() {
@@ -154,9 +164,9 @@ struct Recorder {
 }
 
 impl Recorder {
-    async fn install(self: &Arc<Self>, frame: FrameId) {
+    async fn install(self: &Arc<Self>, frame: FrameId, frame_kind: &str) {
         let realm = Realm { frame: frame.clone(), world: World::Isolated };
-        let expr = format!("({INSTALL})({})", json!(self.id));
+        let expr = format!("({INSTALL})({}, {})", json!(self.id), json!(frame_kind));
         let opts = CallOptions { returns: Returns::Json, await_promise: false, user_activation: false };
         if self.driver.evaluate(&realm, &expr, opts).await.is_err() {
             return;
@@ -212,7 +222,7 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
     let frames = driver.frames().await?;
     let main_frame = frames.first().map(|f| f.id.clone());
     for frame in &frames {
-        recorder.install(frame.id.clone()).await;
+        recorder.install(frame.id.clone(), frame_kind(&frame.id, main_frame.as_ref())).await;
     }
     let watcher = {
         let recorder = recorder.clone();
@@ -222,9 +232,9 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
                     continue;
                 };
                 if main_frame.as_ref() == Some(&frame) {
-                    append_step(&mut recorder.steps.lock().unwrap(), json!({ "kind": "navigation", "url": url }));
+                    append_step(&mut recorder.steps.lock().unwrap(), json!({ "kind": "navigation", "url": url, "frame": "main" }));
                 }
-                recorder.install(frame).await;
+                recorder.install(frame.clone(), frame_kind(&frame, main_frame.as_ref())).await;
             }
         })
     };
