@@ -17,6 +17,9 @@ const RESOLVE_POLL_MS = 150
 const WAIT_POLL_MS = 150
 /** A wait step's own timeout is capped here so a broken macro can't park a replay forever. */
 const MAX_WAIT_MS = 60_000
+/** How long a recorded navigation assert waits for an async SPA router to actually land. */
+export let ASSERT_ARRIVAL_MS = 10_000
+export function setAssertArrivalForTests(ms: number) { ASSERT_ARRIVAL_MS = ms }
 
 type StepEnv = { readonly document: Document; readonly location: Location | { href: string; protocol?: string } }
 
@@ -96,6 +99,14 @@ export async function runStep(env: StepEnv, step: unknown): Promise<StepDetail |
         if (!/^https?:/i.test(step.url)) throw new Error(`Replay can't navigate to ${step.url.split(":")[0]}: pages`)
         env.location.href = step.url
         return { navigating: "goto" }
+      }
+      if (step.mode === "assert") {
+        // SPA routers often fetch data before they pushState, so the recorded landing may arrive a beat after the
+        // click answers. Give it a bounded arrival window before declaring the page somewhere else.
+        const deadline = Date.now() + ASSERT_ARRIVAL_MS
+        while (!macroUrlMatches(env.location.href, step.url) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS))
+        }
       }
       if (!macroUrlMatches(env.location.href, step.url))
         throw new Error(`The page is at ${env.location.href}, expected ${step.url}`)

@@ -32,7 +32,7 @@ afterAll(() => {
 
 const stub = installChrome() // the runner registers a runtime.onMessage listener on import
 // Imported after the stub is in place: the runner registers its listener when it first loads.
-const { actionable, matchCandidate, performCheck, performClick, performFill, performSelect, pressKey, resolveActionable, runStep } = await import("../src/content/macro-runner")
+const { actionable, matchCandidate, performCheck, performClick, performFill, performSelect, pressKey, resolveActionable, runStep, setAssertArrivalForTests } = await import("../src/content/macro-runner")
 
 // A fixture element: attributes, text, visibility, and every event dispatched to it, in order. A `rects`
 // override in `extra` makes it invisible (no boxes on screen).
@@ -248,14 +248,34 @@ describe("step replay (runStep)", () => {
     const location = { href: "https://example.com/login" }
     expect(await runStep({ document: doc([]), location: location as Location }, step("navigation", { mode: "goto", url: "https://example.com/dashboard" }))).toEqual({ navigating: "goto" })
     expect(location.href).toBe("https://example.com/dashboard")
-    await expect(
-      runStep({ document: doc([]), location: { href: "https://example.com/elsewhere" } as Location }, step("navigation", { mode: "assert", url: "https://example.com/dashboard" })),
-    ).rejects.toThrow("expected https://example.com/dashboard")
+    setAssertArrivalForTests(300)
+    try {
+      await expect(
+        runStep({ document: doc([]), location: { href: "https://example.com/elsewhere" } as Location }, step("navigation", { mode: "assert", url: "https://example.com/dashboard" })),
+      ).rejects.toThrow("expected https://example.com/dashboard")
+    } finally {
+      setAssertArrivalForTests(10_000)
+    }
     // Prefix match: a page under the expected URL satisfies the assert.
     await runStep(
       { document: doc([]), location: { href: "https://example.com/dashboard?next=1" } as Location },
       step("navigation", { mode: "assert", url: "https://example.com/dashboard" }),
     )
+  })
+
+  test("navigation assert waits for an async SPA landing within the arrival window", async () => {
+    setAssertArrivalForTests(2_000)
+    const location = { href: "https://example.com/workspace" }
+    try {
+      // The router fetches first, then pushState: the landing arrives a beat after the assert starts.
+      setTimeout(() => { location.href = "https://example.com/project/board" }, 400)
+      await runStep(
+        { document: doc([]), location: location as Location },
+        step("navigation", { mode: "assert", url: "https://example.com/project/board" }),
+      )
+    } finally {
+      setAssertArrivalForTests(10_000)
+    }
   })
 
   test("wait url and wait selector resolve when the condition appears", async () => {
