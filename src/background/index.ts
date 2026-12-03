@@ -5,10 +5,15 @@
 import { AGENT_DIAGNOSTICS, STATUS_PORT, type FromStatusPage, type ToStatusPage } from "../shared/protocol"
 import { createAgentRelay } from "./agent-relay"
 import { TabCleanup } from "./tab-cleanup"
+import { isJsonObject, macroRunActionFromJson } from "../agent-relay/protocol"
+import { MacroReplay } from "./macro-replay"
+import { MacroStore } from "./macro-store"
 
 // Neutral by default; amber while an agent runs, blue while it waits for the user.
 const BADGE_COLORS: Record<string, string> = { default: "#3b3b3b", RUN: "#b45309", WAIT: "#2563eb" }
 const pages = new Set<chrome.runtime.Port>()
+// The action icon remains lend-tab only; opening this feature is an explicit context-menu/Options gesture.
+void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => undefined)
 const agents = createAgentRelay({
   changed: (state) => broadcast({ type: "agents", state }),
   badgesChanged: () => void updateBadges(),
@@ -58,7 +63,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const relay = agents.runtimeMessage(message, sender, sendResponse)
   if (relay !== undefined) return relay
   const page = sender.id === chrome.runtime.id && sender.url?.startsWith(`chrome-extension://${chrome.runtime.id}/`)
-  if (!page || typeof message !== "object" || message?.action !== AGENT_DIAGNOSTICS) return false
+  if (!page || typeof message !== "object" || message === null) return false
+  if (message.action === "macro.ui") {
+    void macroUi(message).then(
+      (result) => sendResponse(result),
+      (error: unknown) => sendResponse({ error: error instanceof Error ? error.message : String(error) }),
+    )
+    return true
+  }
+  if (message.action !== AGENT_DIAGNOSTICS) return false
   void agents.diagnostics().then(
     (text) => sendResponse({ text }),
     (error: unknown) => sendResponse({ text: `Diagnostics failed: ${String(error)}` }),
@@ -67,8 +80,74 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 })
 
 chrome.runtime.onInstalled.addListener((details) => {
+  // [browse-macro] Context menu is an explicit entry point; the toolbar click remains the lend-tab action above.
+  void chrome.contextMenus.removeAll(() => {
+    void chrome.contextMenus.create({ id: "browse-macro-panel", title: "Macro Panel", contexts: ["action"] })
+  })
   if (details.reason === "install") void chrome.tabs.create({ url: chrome.runtime.getURL("onboarding.html?first-run") })
 })
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId !== "browse-macro-panel") return
+  const windowId = tab?.windowId
+  // [browse-macro] This call stays synchronous in the user-gesture handler; do not await before opening.
+  if (windowId !== undefined) void chrome.sidePanel.open({ windowId }).catch(() => notifyPanelFallback())
+  else notifyPanelFallback()
+})
+
+function notifyPanelFallback() {
+  void chrome.notifications.create({
+    type: "basic",
+    iconUrl: "icons/icon-48.png",
+    title: "Could not open Macro Panel",
+    message: "Open browse settings and choose Open Macro Panel instead.",
+  })
+}
+
+/** Extension-page bridge for macro UI; the relay's macros RPC and the local panel share the same store/replay engine. */
+async function macroUi(message: unknown): Promise<unknown> {
+  if (!isJsonObject(message)) throw new Error("Invalid macro UI request")
+  const method = message.method
+  const params = isJsonObject(message.params) ? message.params : {}
+  switch (method) {
+    case "list":
+      return { macros: await MacroStore.list() }
+    case "get": {
+      if (typeof params.id !== "string") throw new Error("Macro id is required")
+      const macro = await MacroStore.get(params.id)
+      if (!macro) throw new Error(`Macro not found: ${params.id}`)
+      return { macro }
+    }
+    case "save":
+      return { macro: await MacroStore.save(params.macro) }
+    case "delete":
+      if (typeof params.id !== "string") throw new Error("Macro id is required")
+      await MacroStore.remove(params.id)
+      return { deleted: true }
+    case "status":
+      // Live answer first (the Side Panel polls this); the remembered value covers a relay that is offline or too
+      // slow, so the panel shows "unavailable" instead of pretending to know.
+      return {
+        relay: agents.state().status,
+        recording: (await agents.queryRecordStatus()) ?? (await MacroStore.readRecordStatus()),
+        replay: await MacroReplay.progress(),
+      }
+    case "run":
+      switch (macroRunActionFromJson(params)) {
+        case "start":
+          if (typeof params.macroId !== "string") throw new Error("Macro id is required")
+          return await MacroReplay.start(params.macroId)
+        case "continue":
+          return await MacroReplay.continueRun()
+        case "progress":
+          return await MacroReplay.progress()
+        case "stop":
+          return await MacroReplay.stop()
+      }
+    default:
+      throw new Error("Unknown macro UI request")
+  }
+}
 
 /** Focuses an open onboarding tab, or opens one. */
 async function openOnboarding() {

@@ -22,6 +22,9 @@
     "page": "settings.html",
     "open_in_tab": true
   },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"
@@ -41,7 +44,9 @@
     "alarms",
     "webNavigation",
     "scripting",
-    "notifications"
+    "notifications",
+    "sidePanel",
+    "contextMenus"
   ],
   "host_permissions": [
     "<all_urls>"

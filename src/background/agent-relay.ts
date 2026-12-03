@@ -48,7 +48,12 @@ import {
   text,
   type AgentBadge,
 } from "./agent-relay/wire"
+
+/** A record-status probe that outlives this is treated as failed; the store keeps its last known value. */
+const PROBE_TIMEOUT_MS = 3_000
 import { installPopupAdoption } from "./agent-relay/popups"
+import { macroRecordStatusFromJson, type MacroRecordStatus } from "../agent-relay/protocol"
+import { MacroStore } from "./macro-store"
 import { DebuggerHub } from "./debugger-hub"
 import { DebuggingBarNotice } from "./debugging-bar-notice"
 import { HandoffNotice } from "./handoff-notice"
@@ -229,6 +234,31 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     // The relay drops a connection that sends more than it accepts; a lost event is better than a reconnect loop.
     if (data === undefined) return log.add("event.dropped", { method: String(message.method) })
     open()?.send(data)
+  }
+
+  // [browse-macro] Requests the extension sends to the relay and waits on: only the record-status probe today. The
+  // relay answers `{id, result}` on the same socket; ids come from this counter so they can't collide with the
+  // relay's own command ids, whose answers route through commands.handle instead.
+  let probeSeq = 0
+  const statusProbes = new Map<number, (status: MacroRecordStatus | undefined) => void>()
+
+  /** Asks the relay what its record session is doing (extension.rs `macros.status`), and remembers the answer so the
+   * reconnect comparison (`recordState`) can tell an active recording from a lost one. `undefined` when the relay is
+   * offline or too slow — the last remembered status keeps showing, never a made-up one. */
+  const queryRecordStatus = async (): Promise<MacroRecordStatus | undefined> => {
+    const current = open()
+    if (!current || current.readyState !== WebSocket.OPEN || status !== "connected") return undefined
+    const id = ++probeSeq
+    const answer = new Promise<MacroRecordStatus | undefined>((resolve) => {
+      statusProbes.set(id, resolve)
+      setTimeout(() => {
+        if (statusProbes.delete(id)) resolve(undefined)
+      }, PROBE_TIMEOUT_MS)
+    })
+    send({ id, method: "macros.status", params: {} })
+    const value = macroRecordStatusFromJson(await answer)
+    if (value) void MacroStore.noteRecordStatus(value)
+    return value
   }
 
   const forget = (tabId: number) => {
@@ -481,8 +511,31 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     }
     current.onmessage = (event) => {
       if (presenceOnly || typeof event.data !== "string") return
-      if (handshake.trusted.has(current)) void commands.handle(current, event.data)
-      else
+      if (handshake.trusted.has(current)) {
+        // A record-status answer carries the probe id and no method: commands.handle would drop it as neither a
+        // command nor one of its own pending ids.
+        const probe = (() => {
+          try {
+            const parsed: unknown = JSON.parse(event.data)
+            if (!isJsonObject(parsed)) return undefined
+            const id = parsed.id
+            if (typeof id === "number" && !("method" in parsed) && statusProbes.has(id))
+              return { id, body: parsed as MacroRecordStatus }
+          } catch {
+            /* not JSON: commands.handle reports it */
+          }
+          return undefined
+        })()
+        if (probe) {
+          const resolve = statusProbes.get(probe.id)
+          statusProbes.delete(probe.id)
+          // Validated as a MacroRecordStatus by the caller (macroRecordStatusFromJson); anything malformed just
+          // resolves undefined there.
+          resolve?.(probe.body)
+          return
+        }
+        void commands.handle(current, event.data)
+      } else
         void handshake.verify(current, event.data).catch((error: unknown) => {
           log.add("pairing.error", { error: text(error) })
           current.close(4006, "Relay failed pairing")
@@ -641,6 +694,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
 
   return {
     state: snapshot,
+    /** [browse-macro] Asks the live relay about its record session; also remembered in the macro store. */
+    queryRecordStatus,
     /** The toolbar badge for a tab: a click waiting for the relay says so until it goes, or is taken back. */
     badge: (tabId: number) => {
       const queued = pendingAttach.get(tabId)

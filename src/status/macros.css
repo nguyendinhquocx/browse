@@ -1,0 +1,210 @@
+/* Shared, narrow-first styling for the macro Side Panel and manager page. */
+.macro-app {
+  --macro-gap: 12px;
+  min-height: 100vh;
+  padding: 16px;
+  color: var(--v2-text-text-base);
+  background: var(--v2-background-bg-base);
+  font-size: 13px;
+  line-height: 19px;
+  overflow-wrap: anywhere;
+}
+
+.macro-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--macro-gap);
+  padding: 14px 12px 12px;
+}
+
+.macro-header,
+.macro-card-title,
+.macro-progress-heading,
+.macro-actions,
+.macro-manager-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.macro-header h1 {
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 600;
+}
+
+.macro-subtitle,
+.macro-muted,
+.macro-url,
+.macro-count,
+.macro-footer {
+  color: var(--v2-text-text-muted);
+}
+
+.macro-statuses,
+.macro-card,
+.macro-replay,
+.macro-empty,
+.macro-step-editor {
+  border: 1px solid var(--v2-border-border-muted);
+  border-radius: 8px;
+  background: var(--v2-background-bg-layer-01);
+}
+
+.macro-statuses {
+  display: grid;
+  gap: 4px;
+  padding: 10px;
+}
+
+.macro-statuses p {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.macro-statuses strong {
+  text-align: right;
+  font-weight: 530;
+}
+
+.status-dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-right: auto;
+  border-radius: 50%;
+  background: var(--v2-text-text-faint);
+}
+
+.status-dot[data-state="connected"] { background: var(--v2-state-fg-success); }
+.status-dot[data-state="lost-recording"] { background: var(--v2-state-fg-warning); }
+
+.macro-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(48vh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.macro-card,
+.macro-empty,
+.macro-replay {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+}
+
+.macro-card h2,
+.macro-empty h2 {
+  min-width: 0;
+  font-size: 14px;
+  line-height: 19px;
+  font-weight: 560;
+}
+
+.macro-card-title { align-items: flex-start; }
+.macro-card-title .macro-count { flex: none; font-size: 12px; }
+.macro-url { font-size: 12px; overflow-wrap: anywhere; }
+.macro-warning { color: var(--v2-state-fg-warning); }
+
+.macro-empty { margin-top: 4px; }
+.macro-empty p { color: var(--v2-text-text-muted); }
+.macro-empty code { overflow-wrap: anywhere; }
+
+.macro-alert,
+.macro-failure {
+  padding: 10px;
+  border: 1px solid var(--v2-state-border-warning);
+  border-radius: 8px;
+  background: var(--v2-state-bg-warning);
+  color: var(--v2-state-fg-warning);
+}
+
+.macro-failure { display: flex; flex-direction: column; gap: 8px; }
+.macro-candidates { overflow-wrap: anywhere; }
+.macro-progress-heading strong { min-width: 0; }
+.macro-progress { color: var(--v2-text-text-muted); }
+.macro-actions { justify-content: flex-start; }
+.macro-run-note { color: var(--v2-text-text-faint); font-size: 12px; }
+
+.macro-manager {
+  max-width: 1050px;
+  margin: 0 auto;
+  padding: 16px 12px;
+}
+
+.macro-manager-header { margin-top: 18px; }
+.macro-manager-header h1 { font-size: 20px; line-height: 26px; font-weight: 560; }
+
+.macro-manager-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.macro-status-summary { margin-left: auto; color: var(--v2-text-text-muted); }
+.macro-manager-buttons, .macro-step-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.macro-notice { margin: 10px 0; color: var(--v2-state-fg-success); }
+.macro-step-editor { overflow-x: auto; }
+.macro-step-table { min-width: 560px; }
+
+.macro-manager-list {
+  display: grid;
+  gap: 10px;
+}
+
+.macro-step-editor {
+  margin-top: 12px;
+  padding: 12px;
+}
+
+.macro-step-editor h3 { margin-bottom: 8px; font-size: 13px; }
+.macro-step-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.macro-step-table th,
+.macro-step-table td {
+  padding: 8px 6px;
+  border-top: 1px solid var(--v2-border-border-muted);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.macro-step-table th { color: var(--v2-text-text-muted); font-weight: 530; }
+.macro-step-table input {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--v2-border-border-base);
+  border-radius: 6px;
+  color: var(--v2-text-text-base);
+  background: var(--v2-background-bg-deep);
+  font: inherit;
+}
+.macro-step-table input:focus-visible,
+.macro-app button:focus-visible,
+.macro-app a:focus-visible {
+  outline: 2px solid var(--v2-border-border-focus);
+  outline-offset: 2px;
+}
+
+@media (min-width: 760px) {
+  .macro-panel { padding: 18px; }
+  .macro-list { max-height: 55vh; }
+  .macro-manager { padding: 24px; }
+}
+
+.macro-step-table th:first-child,
+.macro-step-table td:first-child { width: 52px; }
+.macro-manager-actions { align-items: flex-start; flex-wrap: wrap; }
+.macro-app button { min-height: 44px; }
