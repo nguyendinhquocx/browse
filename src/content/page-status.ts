@@ -1,6 +1,7 @@
 // In-page status for tabs agents use through the browse relay: a "your turn" card when an agent hands
-// the page to the user (logins, 2FA, passkeys, payments). While an agent is running it also removes other
-// extensions' injected frames, which make Chrome drop the debugger. The background injects it (a classic
+// the page to the user (logins, 2FA, passkeys, payments). Other extensions' injected frames, which make Chrome
+// drop the debugger, are removed only when the background asks after a command actually failed on one: doing it
+// preemptively would delete a page's own decoys and give agents away. The background injects it (a classic
 // script: content scripts cannot import modules) only into the top frame of tabs agents use, again after
 // each navigation (src/background/page-scripts.ts).
 //
@@ -30,6 +31,8 @@ if (!(globalThis as Loaded).__opencodeBrowserPageStatus) {
   ;(globalThis as Loaded).__opencodeBrowserPageStatus = true
   chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
     if (typeof message !== "object" || message === null || !("action" in message)) return
+    // Reactive only: the background asks after a debugger command failed on a foreign frame. The page is never
+    // changed just because an agent is using it, so a site's decoy frames stay exactly where the site put them.
     if (message.action === "evict-extension-frames") {
       sendResponse({ removed: evictForeignFrames(document) })
       return
@@ -39,9 +42,6 @@ if (!(globalThis as Loaded).__opencodeBrowserPageStatus) {
     if (message.action !== "page-status.set" || !status) return
     current = status
     completing = undefined
-    // Password managers stay usable while the tab is only lent or waits for the user; while an agent runs
-    // the debugger comes first.
-    if (status.state === "running") evictForeignFrames(document)
     render()
   })
   void chrome.runtime.sendMessage({ action: "page-status.ready" }).catch(() => undefined)
@@ -74,13 +74,11 @@ function render() {
     button.textContent = completing === current.handoffId ? "Continuing…" : "Continue"
     raise()
   }
-  // The observer sees only this world's view of the DOM; the page can't see or disconnect it.
-  if ((current.state === "running" || showing) && document.documentElement) {
+  // The observer watches only while the card shows, and sees only this world's view of the DOM: the page can't see
+  // or disconnect it.
+  if (showing && document.documentElement) {
     observer ??= new MutationObserver((records) => {
-      if (!current) return
-      if (current.state === "running")
-        for (const record of records) for (const node of record.addedNodes) evictForeignFrames(node)
-      if (!waiting()) return
+      if (!current || !waiting()) return
       // A dialog the page opens (showModal sets `open`) goes into the top layer above the card.
       if (records.some((record) => record.attributeName === "open" && record.target !== host && opened(record.target) && covers(record.target)))
         retop()
@@ -187,49 +185,83 @@ function raise() {
 }
 
 /**
- * Removes other extensions' frames and password-manager hosts (1Password's custom elements and Dashlane's
- * webcard keep their UI in closed shadow roots, so the host itself goes) from `root` and the open shadow roots inside it. A frame
- * from another extension makes Chrome refuse debugger commands or detach the debugger. Returns how many
- * elements it removed.
+ * Bitwarden's inline autofill button and list: a custom element with a random tag name, `popover="manual"`, no
+ * id, class or children, a closed shadow root holding its extension frame, and inline `all: initial` plus fixed,
+ * block, top z-index styles, all `!important`. browse's own popover host is a plain `div`, so it never matches.
+ */
+function isBitwardenInlineMenu(element: Element, tag: string): boolean {
+  if (!(element instanceof HTMLElement) || !tag.includes("-")) return false
+  if (element.shadowRoot || element.childNodes.length > 0 || element.id || element.className) return false
+  if (element.getAttribute("popover") !== "manual") return false
+  const style = element.style
+  const important = (name: string, value: string) =>
+    style.getPropertyValue(name) === value && style.getPropertyPriority(name) === "important"
+  return (
+    important("position", "fixed") &&
+    important("display", "block") &&
+    important("z-index", "2147483647") &&
+    // `all: initial !important`; Chromium splits the shorthand once a longhand is set after it.
+    important("color", "initial")
+  )
+}
+
+/**
+ * Removes other extensions' frames and password-manager hosts (1Password's custom elements, Dashlane's webcard and
+ * Bitwarden's inline menu and notification bar keep their UI in closed shadow roots, so the host itself goes) from
+ * `root` and the open shadow roots inside it. A frame from another extension makes Chrome refuse debugger commands
+ * or detach the debugger. Runs only on the background's request, after such a failure, so a normal page (or its own
+ * decoy frames) is never touched. Returns how many elements it removed.
  */
 function evictForeignFrames(root: Node): number {
   const own = `chrome-extension://${chrome.runtime.id}`
-  const foreign = (element: Element) => {
+  const isExtFrame = (element: Element) => {
     const tag = element.tagName.toLowerCase()
-    if (
-      tag.startsWith("com-1password-") ||
-      element.hasAttribute("data-onepassword-extension") ||
-      element.hasAttribute("data-lastpass-root") ||
-      element.id.startsWith("bitwarden-") ||
-      // Dashlane's webcard host keeps its extension frame in a (usually closed) shadow root.
-      (element.hasAttribute("data-dashlanecreated") && element.getAttribute("aria-label") === "dashlane webcard")
-    )
-      return true
     if (tag !== "iframe" && tag !== "frame" && tag !== "object" && tag !== "embed") return false
     const src = element.getAttribute("src") ?? element.getAttribute("data") ?? ""
     return src.startsWith("chrome-extension://") && !src.startsWith(own)
   }
-  let removed = 0
-  const visit = (node: Element | Document | ShadowRoot) => {
-    if (node instanceof Element && foreign(node)) {
-      node.remove()
-      removed++
-      return
-    }
-    if (node instanceof Element && node.shadowRoot) visit(node.shadowRoot)
-    for (const element of Array.from(node.querySelectorAll("*"))) {
-      // Skip what went with an element removed earlier in this walk.
-      if (!node.contains(element)) continue
-      if (foreign(element)) {
-        element.remove()
-        removed++
-        continue
-      }
-      if (element.shadowRoot) visit(element.shadowRoot)
-    }
+  const isPasswordManagerHost = (element: Element) => {
+    const tag = element.tagName.toLowerCase()
+    return (
+      tag.startsWith("com-1password-") ||
+      element.hasAttribute("data-onepassword-extension") ||
+      element.hasAttribute("data-lastpass-root") ||
+      element.id.startsWith("bitwarden-") ||
+      // Bitwarden's save/update notification bar keeps its extension frame in a closed shadow root.
+      tag === "bit-notification-bar-root" ||
+      isBitwardenInlineMenu(element, tag) ||
+      // Dashlane's webcard host keeps its extension frame in a (usually closed) shadow root.
+      (element.hasAttribute("data-dashlanecreated") && element.getAttribute("aria-label") === "dashlane webcard")
+    )
   }
-  if (root instanceof Element || root instanceof Document || root instanceof ShadowRoot) visit(root)
-  return removed
+  const sweep = (predicate: (element: Element) => boolean) => {
+    let removed = 0
+    const visit = (node: Element | Document | ShadowRoot) => {
+      if (node instanceof Element && predicate(node)) {
+        node.remove()
+        removed++
+        return
+      }
+      if (node instanceof Element && node.shadowRoot) visit(node.shadowRoot)
+      for (const element of Array.from(node.querySelectorAll("*"))) {
+        // Skip what went with an element removed earlier in this walk.
+        if (!node.contains(element)) continue
+        if (predicate(element)) {
+          element.remove()
+          removed++
+          continue
+        }
+        if (element.shadowRoot) visit(element.shadowRoot)
+      }
+    }
+    if (root instanceof Element || root instanceof Document || root instanceof ShadowRoot) visit(root)
+    return removed
+  }
+  // Remove concrete chrome-extension:// frames first; only touch closed-shadow password-manager hosts if none were
+  // found in the open DOM, avoiding needless DOM mutation of unrelated elements.
+  const framesRemoved = sweep(isExtFrame)
+  if (framesRemoved > 0) return framesRemoved
+  return sweep(isPasswordManagerHost)
 }
 
 function create() {
