@@ -19,7 +19,25 @@ const INSTALL: &str = r#"(recorderId, frameKind) => {
   const steps = [];
   // [browse-macro] Every step carries the frame it happened in ("main" | "iframe"), decided once at install time;
   // the macro mapper keeps only main-frame steps, so an iframe step can never be replayed against the main frame.
-  const send = (step) => { steps.push({ ...step, frame: frameKind }); world.__browseDemonstration?.wake?.(); };
+  const send = (step) => { steps.push({ ...step, frame: frameKind }); store(); world.__browseDemonstration?.wake?.(); };
+  // A full document load destroys this world with any steps the pump hasn't drained yet. sessionStorage survives
+  // same-origin reloads, so every send mirrors the queue; a reinstall for the same recorder recovers them and
+  // synthesizes the landing navigation, keeping click-before-navigation order intact.
+  const STORE_KEY = "__browseDemonstrationStore";
+  const store = () => {
+    if (frameKind !== "main") return;
+    try { sessionStorage.setItem(STORE_KEY, JSON.stringify({ id: recorderId, steps, lastUrl })); } catch {}
+  };
+  let lastUrl = location.href;
+  if (frameKind === "main") {
+    let prior = null;
+    try { prior = JSON.parse(sessionStorage.getItem(STORE_KEY) || "null"); } catch {}
+    sessionStorage.removeItem(STORE_KEY);
+    if (prior && prior.id === recorderId && Array.isArray(prior.steps)) {
+      for (const step of prior.steps) steps.push({ ...step, frame: frameKind });
+      if (prior.lastUrl && prior.lastUrl !== location.href) steps.push({ kind: "navigation", url: location.href, frame: frameKind });
+    }
+  }
   const cssPath = (element) => {
     const id = element.getAttribute("id");
     if (id) return `#${CSS.escape(id)}`;
@@ -46,6 +64,17 @@ const INSTALL: &str = r#"(recorderId, frameKind) => {
     const text = element.textContent?.replace(/\s+/g, " ").trim();
     return text ? text.slice(0, 120) : undefined;
   };
+  // The element's own text nodes first — badge/counter spans then the stripped full text, which keeps stable
+  // content while dropping trailing state markers (Kaneo card titles, dashboards, notification counts).
+  const ownTextFor = (element) => {
+    let text = "";
+    for (const node of element.childNodes) if (node.nodeType === Node.TEXT_NODE) text += node.textContent ?? "";
+    text = text.replace(/\s+/g, " ").trim();
+    if (text.length === 0 || text.length > 60) {
+      text = (element.textContent ?? "").replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}\u{200D}]+/gu, "").replace(/\s+/g, " ").trim();
+    }
+    return text.length > 0 && text.length <= 60 ? text : undefined;
+  };
   const roleFor = (element) => {
     const explicit = element.getAttribute("role");
     if (explicit) return explicit;
@@ -62,7 +91,8 @@ const INSTALL: &str = r#"(recorderId, frameKind) => {
     if (!actionable) return;
     const role = roleFor(actionable);
     const name = nameFor(actionable);
-    send({ kind: "click", selector: cssPath(actionable), ...(role === undefined ? {} : { role }), ...(name === undefined ? {} : { name }) });
+    const text = ownTextFor(actionable);
+    send({ kind: "click", selector: cssPath(actionable), ...(role === undefined ? {} : { role }), ...(name === undefined ? {} : { name }), ...(text === undefined ? {} : { text }) });
   };
   const onInput = (event) => {
     const element = event.target;
@@ -89,23 +119,43 @@ const INSTALL: &str = r#"(recorderId, frameKind) => {
   document.addEventListener("click", onClick, true);
   document.addEventListener("input", onInput, true);
   document.addEventListener("change", onChange, true);
+  // SPA routers change the URL without loading a document, so the relay's watcher sees no Committed event for
+  // them. popstate/hashchange reach this isolated world; the interval covers pushState/replaceState, which fire
+  // no event at all. The relay dedupes consecutive identical URLs, and a real load discards this world anyway.
+  const detachNavigationWatch = [];
+  if (frameKind === "main") {
+    const navigationCheck = () => {
+      const url = location.href;
+      if (url !== lastUrl) { lastUrl = url; send({ kind: "navigation", url }); }
+    };
+    window.addEventListener("popstate", navigationCheck);
+    window.addEventListener("hashchange", navigationCheck);
+    const poll = setInterval(navigationCheck, 250);
+    detachNavigationWatch.push(() => {
+      window.removeEventListener("popstate", navigationCheck);
+      window.removeEventListener("hashchange", navigationCheck);
+      clearInterval(poll);
+    });
+  }
   const cleanup = () => {
     document.removeEventListener("click", onClick, true);
     document.removeEventListener("input", onInput, true);
     document.removeEventListener("change", onChange, true);
+    for (const detach of detachNavigationWatch) detach();
+    if (frameKind === "main") { try { sessionStorage.removeItem(STORE_KEY); } catch {} }
     const current = world.__browseDemonstration;
     if (current?.id === recorderId) { delete world.__browseDemonstration; current.wake?.(); }
   };
-  world.__browseDemonstration = { id: recorderId, steps, cleanup };
+  world.__browseDemonstration = { id: recorderId, steps, cleanup, store };
 }"#;
 
 const TAKE: &str = r#"(recorderId, waitMs) => {
   const state = globalThis.__browseDemonstration;
   if (!state || state.id !== recorderId) return Promise.resolve(null);
-  if (state.steps.length > 0) return Promise.resolve(state.steps.splice(0));
+  if (state.steps.length > 0) { const taken = state.steps.splice(0); state.store?.(); return Promise.resolve(taken); }
   return new Promise((resolve) => {
     const timer = setTimeout(() => { state.wake = undefined; resolve([]); }, waitMs);
-    state.wake = () => { clearTimeout(timer); state.wake = undefined; resolve(state.steps.splice(0)); };
+    state.wake = () => { clearTimeout(timer); state.wake = undefined; const taken = state.steps.splice(0); state.store?.(); resolve(taken); };
   });
 }"#;
 
@@ -231,7 +281,11 @@ pub async fn demonstrate(relay: &Arc<Relay>, tab: i64, message: &str, timeout: D
                 let PageEvent::Committed { frame, url, .. } = event else {
                     continue;
                 };
-                if main_frame.as_ref() == Some(&frame) {
+                let already_installed = recorder.frames.lock().unwrap().contains(&frame);
+                if main_frame.as_ref() == Some(&frame) && !already_installed {
+                    // A frame that never had a demonstration world can't recover steps from sessionStorage, so the
+                    // relay records this navigation itself. A reinstalling main frame recovers its buffered steps
+                    // and synthesizes the landing inside the world, which keeps click-before-navigation order.
                     append_step(&mut recorder.steps.lock().unwrap(), json!({ "kind": "navigation", "url": url, "frame": "main" }));
                 }
                 recorder.install(frame.clone(), frame_kind(&frame, main_frame.as_ref())).await;

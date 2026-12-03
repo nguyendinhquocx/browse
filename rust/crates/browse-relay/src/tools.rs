@@ -386,6 +386,11 @@ fn demo_candidates(step: &Value) -> anyhow::Result<Vec<SelectorCandidate>> {
         let quoted = serde_json::to_string(name)?;
         candidates.push(SelectorCandidate { kind: CandidateKind::Role, value: format!("role={role}[name={quoted}]") });
     }
+    // The element's own text, when the recorder captured one, outlives positional drift; the full name above can
+    // still be polluted by dynamic labels (task markers, counters), so the exact own-text candidate sits between.
+    if let Some(text) = step["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        candidates.push(SelectorCandidate { kind: CandidateKind::Text, value: text.into() });
+    }
     candidates.push(SelectorCandidate { kind: CandidateKind::Css, value: selector.into() });
     Ok(candidates)
 }
@@ -619,4 +624,43 @@ pub fn tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(MacrosTool),
         Arc::new(SettingsTool),
     ]
+}
+
+#[cfg(test)]
+mod demo_candidates_tests {
+    use super::*;
+    use crate::macros::CandidateKind;
+
+    #[test]
+    fn candidates_order_role_text_css_when_own_text_was_captured() {
+        let step = json!({ "kind": "click", "selector": "#root > button:nth-of-type(2)", "role": "button", "name": "TOD-409browse \u{2b55}\u{2b55}\u{2b55}", "text": "maiii" });
+        let candidates = demo_candidates(&step).unwrap();
+        let kinds: Vec<_> = candidates.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [CandidateKind::Role, CandidateKind::Text, CandidateKind::Css]);
+        assert_eq!(candidates[0].value, "role=button[name=\"TOD-409browse \u{2b55}\u{2b55}\u{2b55}\"]");
+        assert_eq!(candidates[1].value, "maiii");
+        assert_eq!(candidates[2].value, "#root > button:nth-of-type(2)");
+    }
+
+    #[test]
+    fn candidates_stay_role_css_without_captured_text() {
+        let step = json!({ "kind": "click", "selector": "#save", "role": "button", "name": "Save" });
+        let candidates = demo_candidates(&step).unwrap();
+        let kinds: Vec<_> = candidates.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [CandidateKind::Role, CandidateKind::Css]);
+    }
+
+    #[test]
+    fn blank_or_missing_text_is_dropped() {
+        let step = json!({ "kind": "click", "selector": "#save", "role": "button", "name": "Save", "text": "   " });
+        let candidates = demo_candidates(&step).unwrap();
+        assert_eq!(candidates.iter().filter(|c| c.kind == CandidateKind::Text).count(), 0);
+        let step = json!({ "kind": "click", "selector": "#save", "role": "button", "name": "Save", "text": "" });
+        assert_eq!(demo_candidates(&step).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn missing_selector_fails_closed() {
+        assert!(demo_candidates(&json!({ "kind": "click", "role": "button", "name": "Save" })).is_err());
+    }
 }

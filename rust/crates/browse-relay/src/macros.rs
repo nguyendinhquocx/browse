@@ -299,9 +299,10 @@ fn selector(args: &Value) -> Result<String, String> {
 }
 fn css(args: &Value) -> Result<Vec<SelectorCandidate>, String> {
     let value = selector(args)?;
-    let kind = if value.starts_with("role=") { CandidateKind::Role }
-        else if value.starts_with("text=") { CandidateKind::Text }
-        else { CandidateKind::Css };
+    // The replay matcher compares a Text candidate's value to the element's text verbatim, so the `text=` input
+    // prefix is grammar, not content: strip it or the candidate can never match anything.
+    if let Some(text) = value.strip_prefix("text=") { return Ok(vec![SelectorCandidate { kind: CandidateKind::Text, value: text.into() }]); }
+    let kind = if value.starts_with("role=") { CandidateKind::Role } else { CandidateKind::Css };
     Ok(vec![SelectorCandidate { kind, value }])
 }
 fn map_action(name: &str, args: &Value, output: Option<&Value>) -> Mapped {
@@ -424,6 +425,11 @@ mod tests {
     #[test] fn goto_and_non_goto_mapping() {
         assert_eq!(steps(map_action("navigate", &json!({"url":"https://example.com"}), None))[0].kind(), "navigation");
         assert!(reason(map_action("navigate", &json!({"action":"reload"}), None)).contains("reload"));
+    }
+    #[test] fn text_prefix_is_grammar_not_content() {
+        let candidates = css(&json!({"selector":"text=\u{110}\u{103}ng nh\u{e2}p"})).unwrap();
+        assert_eq!(candidates[0].kind, CandidateKind::Text);
+        assert_eq!(candidates[0].value, "\u{110}\u{103}ng nh\u{e2}p");
     }
     #[test] fn stable_selector_only_and_iframe_fail_closed() {
         assert_eq!(steps(map_action("click", &json!({"selector":"#save"}), None))[0].kind(), "click");
