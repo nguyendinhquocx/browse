@@ -388,6 +388,30 @@ describe("navigation acknowledgements and observational waits", () => {
     expect(dispatched.map((entry) => entry.step.kind)).toEqual(["click"])
   })
 
+  test("a navigation after the final recorded step is the run's landing and completes", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#finish")]))
+    runnerReply = () => {
+      [...stub.state.tabs.values()].at(-1)!.url = "https://example.com/board"
+      return { ok: true }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(await MacroReplay.progress()).toMatchObject({ status: "complete", stepIndex: 0 })
+  })
+
+  test("a lost click response with an observed navigation on the final step still completes", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#finish")]))
+    runnerReply = () => {
+      [...stub.state.tabs.values()].at(-1)!.url = "https://example.com/board"
+      throw new Error("Could not establish connection. Receiving end does not exist.")
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(await MacroReplay.progress()).toMatchObject({ status: "complete", stepIndex: 0 })
+  })
+
   test("observational wait retries boundedly while the new document's content listener appears", async () => {
     await openWindow()
     const saved = await MacroStore.save(macro([{ kind: "wait", condition: "selector", value: "#ready", timeoutMs: 100, frame: "main" }]))

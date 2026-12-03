@@ -288,7 +288,9 @@ async function driveStep(entry: RunState, macro: MacroRecord, index: number, ses
       const after = await getTab(tabId)
       const navigationObserved = after !== undefined && (after.status === "loading" || (after.url ?? "") !== urlBefore)
       const next = macro.steps[index + 1]
-      const acknowledged = next?.kind === "wait" || (next?.kind === "navigation" && next.mode === "assert")
+      // The final step needs no acknowledgement: nothing follows it, so an observed navigation can only be the
+      // action's own landing (the demonstration ended there). Mid-run, only an explicit wait/assert acknowledges.
+      const acknowledged = next === undefined || next?.kind === "wait" || (next?.kind === "navigation" && next.mode === "assert")
       if (navigationObserved && acknowledged && OBSERVES_NAVIGATION.includes(step.kind)) {
         const arrived = await finishNavigation(entry, macro, index, tabId, session, urlBefore)
         if (arrived === "stopped") return "stopped"
@@ -349,8 +351,9 @@ async function finishNavigation(entry: RunState, macro: MacroRecord, index: numb
   return index + 1
 }
 
-/** After a step that can move the page: a following recorded `assert` that matches consumes itself; any other
- * URL change means the run no longer knows where the page is. */
+/** After a step that can move the page: on the final step a URL change is the recorded flow's own landing
+ * (nothing follows it, and the original demonstration ended there too); otherwise a following recorded `assert`
+ * that matches consumes itself, and any other URL change means the run no longer knows where the page is. */
 async function checkUnexpectedNavigation(entry: RunState, macro: MacroRecord, index: number, tabId: number, session: Session, urlBefore: string): Promise<number | "stopped"> {
   const mark = (stepIndex: number, patch: Partial<RunState>): RunState => ({ ...entry, reason: undefined, stepIndex, ...patch })
   const tab = await getTab(tabId)
@@ -362,6 +365,10 @@ async function checkUnexpectedNavigation(entry: RunState, macro: MacroRecord, in
   const urlAfter = tab.url ?? ""
   if (urlAfter === urlBefore) return index + 1
   const next = macro.steps[index + 1]
+  if (!next)
+    // Last recorded step: the demonstration ended right after this action, so its navigation is the expected
+    // landing, not drift. There are no later steps a surprise URL could misdirect; settle the load and finish.
+    return await finishNavigation(entry, macro, index, tabId, session, urlBefore)
   // A recorded redirect assert consumes itself; a wait remains a real next step and runs only after load settles.
   if (next?.kind === "wait") {
     const loaded = await waitForTabLoad(tabId, NAVIGATION_LOAD_TIMEOUT_MS)

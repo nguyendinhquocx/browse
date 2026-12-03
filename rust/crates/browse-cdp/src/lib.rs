@@ -1725,8 +1725,7 @@ impl TabDriver for CdpTabDriver {
             Err(DriverError::Protocol(message))
                 if beyond && message.contains("Unable to capture screenshot") && clip.is_some() =>
             {
-                // A let-chain in a match guard needs a newer rustc than the fork's build machines; keep the
-                // guard to the boolean test and unwrap with let-else here.
+                // let-chains in match guards need rustc >1.89; keep the guard boolean-only, unwrap here.
                 let Some((x, y, w, h, s)) = clip else { unreachable!("clip.is_some() guarded above") };
                 let stitched = self.capture_tiled(x, y, w, h, s).await.map_err(|error| {
                     DriverError::Protocol(format!(
