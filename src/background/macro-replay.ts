@@ -324,6 +324,27 @@ async function driveStep(entry: RunState, macro: MacroRecord, index: number, ses
   if (session.aborted) return "stopped"
 
   if (navigating) return await finishNavigation(entry, macro, index, tabId, session, urlBefore)
+
+  // A press can land before a freshly opened replay tab finishes hydrating its framework: the click answers,
+  // the page stays put, and the recorded macro says this press navigates. While the recorded landing hasn't
+  // appeared, redeliver the same press a bounded number of times. The step's completed marker already covers
+  // this: recovery never re-runs a completed step, and the recorded assert still validates the final URL, so a
+  // crash mid-redelivery degrades to the assert's own fail-safe verdict.
+  const next = macro.steps[index + 1]
+  if (sideEffect && !session.aborted && next?.kind === "navigation" && next.mode === "assert") {
+    for (let redelivery = 0; redelivery < 2; redelivery++) {
+      const current = await getTab(tabId)
+      if (macroUrlMatches(current?.url ?? "", next.url)) break
+      if (session.aborted) return "stopped"
+      await sleep(1_200)
+      const retry = await sendStepMessage(tabId, step)
+      if (!isJsonObject(retry) || retry.ok !== true) break
+      const moved = await getTab(tabId)
+      if (macroUrlMatches(moved?.url ?? "", next.url))
+        return await finishNavigation(entry, macro, index, tabId, session, urlBefore)
+    }
+  }
+
   if (OBSERVES_NAVIGATION.includes(step.kind)) return await checkUnexpectedNavigation(entry, macro, index, tabId, session, urlBefore)
   return index + 1
 }

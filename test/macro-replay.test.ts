@@ -388,6 +388,42 @@ describe("navigation acknowledgements and observational waits", () => {
     expect(dispatched.map((entry) => entry.step.kind)).toEqual(["click"])
   })
 
+  test("an inert press is redelivered while the recorded landing hasn't appeared", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#row"), { kind: "navigation", mode: "assert", url: "https://example.com/board", frame: "main" }]))
+    let rowClicks = 0
+    runnerReply = () => {
+      if ((dispatched.at(-1)?.step as { kind?: string })?.kind === "click") {
+        rowClicks += 1
+        if (rowClicks >= 2) [...stub.state.tabs.values()].at(-1)!.url = "https://example.com/board"
+        return { ok: true }
+      }
+      return { ok: true }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete", 8_000)
+    expect(await MacroReplay.progress()).toMatchObject({ status: "complete", stepIndex: 1 })
+    expect(rowClicks).toBe(2)
+  })
+
+  test("redelivery is capped at two attempts, then the assert still validates", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#row"), { kind: "navigation", mode: "assert", url: "https://example.com/board", frame: "main" }]))
+    let clickDeliveries = 0
+    runnerReply = (message) => {
+      const kind = (message.step as { kind?: string } | undefined)?.kind
+      if (kind === "click") {
+        clickDeliveries += 1
+        return { ok: true }
+      }
+      return { ok: false, error: "The page is at https://example.com/workspace, expected https://example.com/board" }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "failed", 8_000)
+    expect(await MacroReplay.progress()).toMatchObject({ status: "failed" })
+    expect(clickDeliveries).toBe(3)
+  })
+
   test("a navigation after the final recorded step is the run's landing and completes", async () => {
     await openWindow()
     const saved = await MacroStore.save(macro([click("#finish")]))
