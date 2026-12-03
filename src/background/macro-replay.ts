@@ -49,6 +49,8 @@ const NAVIGATION_LOAD_TIMEOUT_MS = 20_000
 /** The same wait for the macro's start page, before any step has run. */
 const START_LOAD_TIMEOUT_MS = 15_000
 const LOAD_POLL_MS = 100
+/** Wait steps are observational, so a missing content listener after navigation may be retried briefly. */
+const WAIT_RECEIVER_GRACE_MS = 3_000
 
 async function readState(): Promise<RunState | undefined> {
   const stored = (await chrome.storage.local.get(RUN_STATE_KEY))[RUN_STATE_KEY]
@@ -155,8 +157,30 @@ function hasSideEffect(step: MacroStep): boolean {
   return true
 }
 
+function isMissingContentListener(error: unknown): boolean {
+  const message = text(error).toLowerCase()
+  return message.includes("receiving end does not exist") ||
+    message.includes("could not establish connection") ||
+    message.includes("message channel is closed") ||
+    message.includes("message port closed before a response")
+}
+
+/** Dispatches a step once, except an observational wait may retry while a newly navigated document installs its
+ * listener. Side-effecting actions are never retried after a lost response. */
+async function sendStepMessage(tabId: number, step: MacroStep): Promise<unknown | typeof TIMED_OUT> {
+  const retryUntil = Date.now() + WAIT_RECEIVER_GRACE_MS
+  for (;;) {
+    try {
+      return await withTimeout(chrome.tabs.sendMessage(tabId, { action: "macro.step", step }), STEP_TIMEOUT_MS)
+    } catch (error) {
+      if (step.kind !== "wait" || !isMissingContentListener(error) || Date.now() >= retryUntil) throw error
+      await sleep(LOAD_POLL_MS)
+    }
+  }
+}
+
 /** Steps after which a URL change is the page reacting, not a recorded step: a following `assert` is the
- * recorded expectation, any other change means the run no longer knows where the page is. */
+ * recorded expectation, and a following wait can verify the destination without replaying the side effect. */
 const OBSERVES_NAVIGATION: readonly MacroStep["kind"][] = ["click", "fill", "check", "select", "press"]
 
 function originOf(url: string): string | undefined {
@@ -245,9 +269,9 @@ async function driveStep(entry: RunState, macro: MacroRecord, index: number, ses
     if (session.aborted) return "stopped"
   }
 
-  let response: unknown
+  let response: unknown | typeof TIMED_OUT
   try {
-    response = await withTimeout(chrome.tabs.sendMessage(tabId, { action: "macro.step", step }), STEP_TIMEOUT_MS)
+    response = await sendStepMessage(tabId, step)
   } catch (error) {
     if (navigating) {
       // The goto very likely navigated the page away mid-message (killing the runner). Confirm from the tab:
@@ -258,9 +282,24 @@ async function driveStep(entry: RunState, macro: MacroRecord, index: number, ses
         return await finishNavigation(entry, macro, index, tabId, session, urlBefore)
       return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: the replay tab didn't confirm the navigation (${text(error)})`)
     }
-    if (sideEffect)
-      // The marker is uncertain and the answer is lost (the page navigated, the runner died): fail safe.
+    if (sideEffect) {
+      // A click/submit may have navigated the tab and destroyed its old content-script response channel. Do not
+      // redispatch: only accept the observed navigation when the next recorded step explicitly acknowledges it.
+      const after = await getTab(tabId)
+      const navigationObserved = after !== undefined && (after.status === "loading" || (after.url ?? "") !== urlBefore)
+      const next = macro.steps[index + 1]
+      const acknowledged = next?.kind === "wait" || (next?.kind === "navigation" && next.mode === "assert")
+      if (navigationObserved && acknowledged && OBSERVES_NAVIGATION.includes(step.kind)) {
+        const arrived = await finishNavigation(entry, macro, index, tabId, session, urlBefore)
+        if (arrived === "stopped") return "stopped"
+        const settled = await getTab(tabId)
+        if (next?.kind === "navigation" && next.mode === "assert" && (!settled || !macroUrlMatches(settled.url ?? "", next.url)))
+          return await stopAt(mark({ phase: "completed" }), "interrupted", `Step ${index + 1}: navigation did not reach the expected URL ${next.url}`)
+        return arrived
+      }
+      // The marker is uncertain and there is no explicit next-step acknowledgement: fail safe, never replay it.
       return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: the replay tab stopped responding (${text(error)}); the step may have run`)
+    }
     return await stopAt(entered, "failed", `Step ${index + 1} failed: ${text(error)}`)
   }
   if (response === TIMED_OUT)
@@ -287,8 +326,8 @@ async function driveStep(entry: RunState, macro: MacroRecord, index: number, ses
   return index + 1
 }
 
-/** After a goto's dispatch (answered or confirmed from the tab): mark the step done, wait for the page to
- * settle, then hand the run to the recorded-redirect check. */
+/** After a navigation is confirmed (goto, or an observed navigation from a side-effect step): mark it done, wait for
+ * the page to settle, then let the next recorded assert/wait validate the destination. */
 async function finishNavigation(entry: RunState, macro: MacroRecord, index: number, tabId: number, session: Session, urlBefore: string): Promise<number | "stopped"> {
   const mark = (patch: Partial<RunState>): RunState => ({ ...entry, reason: undefined, stepIndex: index, ...patch })
   const write = await persist(session, mark({ phase: "completed", status: "running" }))
@@ -323,6 +362,15 @@ async function checkUnexpectedNavigation(entry: RunState, macro: MacroRecord, in
   const urlAfter = tab.url ?? ""
   if (urlAfter === urlBefore) return index + 1
   const next = macro.steps[index + 1]
+  // A recorded redirect assert consumes itself; a wait remains a real next step and runs only after load settles.
+  if (next?.kind === "wait") {
+    const loaded = await waitForTabLoad(tabId, NAVIGATION_LOAD_TIMEOUT_MS)
+    if (loaded !== "loaded") {
+      await finishWith(session, mark(index, { phase: "completed" }), "interrupted", loaded === "closed" ? `Step ${index + 1}: the replay tab was closed after navigation` : `Step ${index + 1}: the page didn't finish loading after navigation`)
+      return "stopped"
+    }
+    return index + 1
+  }
   // The recorded redirect: the assert is observational, so even a crash here re-runs it safely.
   if (next && next.kind === "navigation" && next.mode === "assert" && macroUrlMatches(urlAfter, next.url)) {
     const beforeWrite = await persist(session, mark(index + 1, { phase: "before-dispatch", status: "running" }))
@@ -483,7 +531,36 @@ export async function recover(): Promise<void> {
       await conclude(session, state, "interrupted", `Step ${state.stepIndex + 1} was in flight when the worker restarted; the step may have run`)
       return
     }
-    void drive(state, macro, session)
+
+    let resumable = state
+    if (state.phase === "before-dispatch" && state.stepIndex === 0) {
+      // At step 0 no recorded step has run, so reopening startUrl cannot repeat an earlier side effect. A missing tab
+      // later in the macro is deliberately NOT reconstructed: its DOM/page state may depend on already-completed steps.
+      let tab = state.tabId === undefined ? undefined : await getTab(state.tabId)
+      if (!tab) {
+        try {
+          tab = await chrome.tabs.create({ url: macro.startUrl, active: false })
+        } catch (error) {
+          await conclude(session, state, "interrupted", `The replay tab was lost before step 1 and could not be reopened (${text(error)})`)
+          return
+        }
+        if (tab.id === undefined) {
+          await conclude(session, state, "interrupted", "The replay tab was lost before step 1 and the replacement tab has no id")
+          return
+        }
+        resumable = { ...state, tabId: tab.id }
+        if ((await persist(session, resumable)) !== true) {
+          await conclude(session, state, "interrupted", `The replacement replay tab id could not be saved (${lastStorageError}); nothing was dispatched`)
+          return
+        }
+      }
+      const loaded = await waitForTabLoad(tab.id!, START_LOAD_TIMEOUT_MS)
+      if (loaded !== "loaded") {
+        await conclude(session, resumable, "interrupted", loaded === "closed" ? "The replacement replay tab was closed before step 1" : `The replacement replay tab did not load within ${START_LOAD_TIMEOUT_MS / 1000}s`)
+        return
+      }
+    }
+    void drive(resumable, macro, session)
   } catch (error) {
     endOwnSession(session)
     await persist(session, { ...state, status: "failed", reason: `Recovery failed: ${text(error)}` }).catch(() => undefined)

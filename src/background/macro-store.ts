@@ -155,8 +155,14 @@ export async function readRecordStatus(): Promise<MacroRecordStatus> {
  * means the recording is "lost". Without a remembered identity there is nothing to compare, so "unknown".
  */
 export function recordState(expected: MacroRecordStatus, current: MacroRecordStatus): MacroRecordStatus["state"] {
-  if (current.state === "unknown" || expected.relayInstanceId === undefined) return "unknown"
-  return expected.relayInstanceId === current.relayInstanceId && expected.sessionId === current.sessionId
-    ? "active"
-    : "lost"
+  if (current.state === "unknown") return "unknown"
+  if (current.state === "active" || current.state === "stopped" || current.state === "disconnected") return current.state
+  // The relay reports `lost` both when it has never recorded and when it restarted after a known recording.
+  // Only the latter is user-visible as lost; a previously stopped session stays stopped across a relay restart.
+  if (expected.state === "lost") return "lost"
+  if (expected.state === "stopped") return "stopped"
+  if (expected.state !== "active" && expected.state !== "disconnected") return "unknown"
+  if (!expected.relayInstanceId || !expected.sessionId) return "unknown"
+  const sameSession = expected.relayInstanceId === current.relayInstanceId && expected.sessionId === current.sessionId
+  return sameSession ? "unknown" : "lost"
 }

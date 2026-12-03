@@ -184,6 +184,47 @@ describe("write-ahead invariant (kill matrix)", () => {
     expect(targets).toEqual(["#b", "#c"])
   })
 
+  test("browser restart with a missing replay tab at step 0 reopens startUrl and dispatches the safe undispatched step", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#increment")]))
+    const oldTab = await stub.chrome.tabs.create({ url: saved.startUrl, active: false })
+    stub.state.tabs.delete(oldTab.id!) // browser restart closed the old replay tab but left storage.local intact
+    await seedMarker({ macroId: saved.id, tabId: oldTab.id, stepIndex: 0, phase: "before-dispatch" })
+    await MacroReplay.recover()
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(dispatched).toHaveLength(1)
+    expect(dispatched[0]!.tabId).not.toBe(oldTab.id)
+    expect((await stub.chrome.tabs.get(dispatched[0]!.tabId)).url).toBe(saved.startUrl)
+  })
+
+  test("recovery does not dispatch on a replacement tab until its id is durably stored", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#increment")]))
+    const oldTab = await stub.chrome.tabs.create({ url: saved.startUrl, active: false })
+    stub.state.tabs.delete(oldTab.id!)
+    await seedMarker({ macroId: saved.id, tabId: oldTab.id, stepIndex: 0, phase: "before-dispatch" })
+    refuseWrite = (items) => {
+      const marker = items.macroRunState as { phase?: string; tabId?: number } | undefined
+      return marker?.phase === "before-dispatch" && marker.tabId !== oldTab.id
+    }
+    await MacroReplay.recover()
+    await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
+    expect(dispatched).toHaveLength(0)
+    expect((await MacroReplay.progress()).reason).toContain("replacement replay tab id could not be saved")
+  })
+
+  test("browser restart after earlier steps does not reconstruct an unknown page state", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#already-done"), click("#next")]))
+    const oldTab = await stub.chrome.tabs.create({ url: saved.startUrl, active: false })
+    stub.state.tabs.delete(oldTab.id!)
+    await seedMarker({ macroId: saved.id, tabId: oldTab.id, stepIndex: 1, phase: "before-dispatch" })
+    await MacroReplay.recover()
+    await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
+    expect(dispatched).toHaveLength(0)
+    expect((await MacroReplay.progress()).reason).toContain("replay tab was closed")
+  })
+
   test("killed after dispatch, before the completed marker: Interrupted, never re-dispatched", async () => {
     await MacroStore.save(macro([click("#a"), click("#b"), click("#c")]))
     const tab = await stub.chrome.tabs.create({ url: "https://example.com/" })
@@ -288,6 +329,78 @@ describe("recorded redirects", () => {
     await eventually(async () => (await MacroReplay.progress()).status === "complete")
     expect(dispatched.length).toBe(2)
     expect((await MacroReplay.progress()).reason).toBeUndefined()
+  })
+})
+
+describe("navigation acknowledgements and observational waits", () => {
+  test("a successful click navigation permits the following URL wait", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([
+      click("#next"),
+      { kind: "wait", condition: "url", value: "https://example.com/next", timeoutMs: 100, frame: "main" },
+      click("#done"),
+    ]))
+    runnerReply = (message) => {
+      if (message.step?.kind === "click" && (message.step as { selectorCandidates?: { value: string }[] }).selectorCandidates?.[0]?.value === "#next")
+        [...stub.state.tabs.values()].at(-1)!.url = "https://example.com/next"
+      return { ok: true }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(await MacroReplay.progress()).toMatchObject({ status: "complete" })
+    expect(dispatched.map((entry) => entry.step.kind)).toEqual(["click", "wait", "click"])
+  })
+
+  test("lost click response plus observed navigation permits only a following explicit selector wait", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([
+      click("#next"),
+      { kind: "wait", condition: "selector", value: "#page-title", timeoutMs: 100, frame: "main" },
+      click("#done"),
+    ]))
+    runnerReply = (message) => {
+      const selector = (message.step as { selectorCandidates?: { value: string }[] } | undefined)?.selectorCandidates?.[0]?.value
+      if (message.step?.kind === "click" && selector === "#next") {
+        [...stub.state.tabs.values()].at(-1)!.url = "https://example.com/next"
+        throw new Error("The page moved into back/forward cache; the message channel is closed")
+      }
+      return { ok: true }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(await MacroReplay.progress()).toMatchObject({ status: "complete" })
+    expect(dispatched.map((entry) => entry.step.kind)).toEqual(["click", "wait", "click"])
+  })
+
+  test("lost click response without an explicit following wait/assert stays interrupted and never retries the click", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#next"), click("#dangerous-next")]))
+    runnerReply = (message) => {
+      if (message.step?.kind === "click") {
+        [...stub.state.tabs.values()].at(-1)!.url = "https://example.com/next"
+        throw new Error("Could not establish connection. Receiving end does not exist.")
+      }
+      return { ok: true }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
+    expect(await MacroReplay.progress()).toMatchObject({ status: "interrupted" })
+    expect(dispatched.map((entry) => entry.step.kind)).toEqual(["click"])
+  })
+
+  test("observational wait retries boundedly while the new document's content listener appears", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([{ kind: "wait", condition: "selector", value: "#ready", timeoutMs: 100, frame: "main" }]))
+    let waitAttempts = 0
+    runnerReply = (message) => {
+      if (message.step?.kind === "wait" && ++waitAttempts < 3)
+        throw new Error("Could not establish connection. Receiving end does not exist.")
+      return { ok: true }
+    }
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    expect(await MacroReplay.progress()).toMatchObject({ status: "complete" })
+    expect(waitAttempts).toBe(3)
   })
 })
 

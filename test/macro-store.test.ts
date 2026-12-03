@@ -99,6 +99,18 @@ describe("macro store CRUD", () => {
     expect(MacroStore.get("nope")).resolves.toBeUndefined()
   })
 
+  test("Rust RFC 3339 timestamps normalize to epoch milliseconds; numeric exports stay compatible", async () => {
+    await reset()
+    const iso = "2026-12-03T04:53:48.898Z"
+    const savedIso = await MacroStore.save(macro({ createdAt: iso }))
+    expect(savedIso.createdAt).toBe(Date.parse(iso))
+    expect(typeof savedIso.createdAt).toBe("number")
+    const numeric = 1_700_000_000_123
+    expect((await MacroStore.save(macro({ createdAt: numeric }))).createdAt).toBe(numeric)
+    await expect(MacroStore.save(macro({ createdAt: "2026-02-30T04:53:48.898Z" }))).rejects.toThrow("createdAt")
+    await expect(MacroStore.save(macro({ createdAt: Number.POSITIVE_INFINITY }))).rejects.toThrow("createdAt")
+  })
+
   test("a malformed macro is refused with the reason", async () => {
     await reset()
     expect(MacroStore.save({ ...macro(), schemaVersion: 99 })).rejects.toThrow("schemaVersion")
@@ -275,12 +287,14 @@ describe("record status (macros.status skeleton)", () => {
     expect(macroRecordStatusFromJson("active")).toBeUndefined()
   })
 
-  test("the reconnect comparison: same relay instance and session is active, anything else is lost", async () => {
+  test("the reconnect comparison requires a known identity before reporting lost", async () => {
     const expected = { state: "active" as const, relayInstanceId: "relay-1", sessionId: "ses-1", stepCount: 3 }
     expect(MacroStore.recordState(expected, { state: "active", relayInstanceId: "relay-1", sessionId: "ses-1", stepCount: 9 })).toBe("active")
-    expect(MacroStore.recordState(expected, { state: "active", relayInstanceId: "relay-2", sessionId: "ses-1", stepCount: 0 })).toBe("lost")
-    expect(MacroStore.recordState(expected, { state: "lost", stepCount: 0 })).toBe("lost")
-    expect(MacroStore.recordState({ state: "unknown", stepCount: 0 }, { state: "active", relayInstanceId: "relay-1", sessionId: "ses-1", stepCount: 1 })).toBe("unknown")
+    expect(MacroStore.recordState({ state: "unknown", stepCount: 0 }, { state: "active", relayInstanceId: "relay-1", sessionId: "ses-1", stepCount: 1 })).toBe("active")
+    expect(MacroStore.recordState(expected, { state: "lost", relayInstanceId: "relay-2", sessionId: "ses-1", stepCount: 0 })).toBe("lost")
+    expect(MacroStore.recordState({ state: "unknown", stepCount: 0 }, { state: "lost", relayInstanceId: "relay-2", stepCount: 0 })).toBe("unknown")
+    expect(MacroStore.recordState({ state: "stopped", relayInstanceId: "relay-1", sessionId: "ses-1", stepCount: 3 }, { state: "lost", relayInstanceId: "relay-2", stepCount: 0 })).toBe("stopped")
+    expect(MacroStore.recordState({ ...expected, state: "disconnected" }, { state: "disconnected", relayInstanceId: "relay-1", sessionId: "ses-1", stepCount: 4 })).toBe("disconnected")
   })
 
   test("the wire envelope's `result` member parses, and the relay's extended states do too", () => {

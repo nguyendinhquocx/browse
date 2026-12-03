@@ -218,7 +218,15 @@ export function macroFromJson(value: unknown): MacroRecord {
     throw new Error(`Invalid macro: schemaVersion must be ${macroSchemaVersion}`)
   if (typeof value.id !== "string" || !value.id) throw new Error("Invalid macro: id")
   if (typeof value.name !== "string") throw new Error("Invalid macro: name")
-  if (typeof value.createdAt !== "number") throw new Error("Invalid macro: createdAt")
+  // Rust's macros tool currently sends RFC 3339 UTC (`now_iso`); normalize that wire form to the extension's
+  // canonical epoch-millisecond number. Keep accepting numeric exports from the manager and older builds.
+  const createdAt = (() => {
+    if (typeof value.createdAt === "number") return Number.isFinite(value.createdAt) ? value.createdAt : undefined
+    if (typeof value.createdAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.createdAt)) return undefined
+    const parsed = Date.parse(value.createdAt)
+    return Number.isFinite(parsed) && new Date(parsed).toISOString() === value.createdAt ? parsed : undefined
+  })()
+  if (createdAt === undefined) throw new Error("Invalid macro: createdAt (expected epoch milliseconds or RFC 3339 UTC)")
   if (!isHttpUrl(value.startUrl)) throw new Error("Invalid macro: startUrl (http/https required)")
   if (!Array.isArray(value.steps)) throw new Error("Invalid macro: steps")
   value.steps.forEach(validateMacroStep)
@@ -238,7 +246,7 @@ export function macroFromJson(value: unknown): MacroRecord {
     schemaVersion: macroSchemaVersion,
     id: value.id,
     name: value.name,
-    createdAt: value.createdAt,
+    createdAt,
     startUrl: value.startUrl,
     steps: value.steps as unknown as MacroStep[],
     ...(incomplete ? { incomplete } : {}),
