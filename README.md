@@ -247,6 +247,34 @@ extension from your browser to finish.
   as PDF** gives agents the `pdf` tool and `page.pdf()` in `execute`. Restart your agent after turning one on so it
   sees the new tool. Labs features only work in browsers that have the browse extension.
 
+## Macro record & replay
+
+Save a browser flow once, replay it from the Macro Panel whenever you like — no agent, no relay and no AI in the loop.
+Right-click the browse toolbar icon to open the Macro Panel, and **Manage** for import, export and editing.
+
+**Two ways to record** — ask your agent, and the agent saves the steps with the `macros` tool:
+
+- **Show me how.** The agent calls `demonstrate` on a tab; a card asks you to do the flow while your clicks, typing and
+  navigations are recorded, until you click **Continue** on the card. Password fields are never recorded: the step is
+  saved redacted, and on replay the macro pauses and asks you to type the value on the replay tab, then Continue in the
+  panel.
+- **Record what the agent does.** The agent starts a recording session (`macros record-on`), and the successful actions
+  it takes on the tab become steps. Values are kept verbatim, so the saved macro warns you to review it before keeping
+  or sharing: recording a sensitive sign-in stores whatever was typed.
+
+**Replay.** Pick the macro in the Macro Panel and press **Run** on the tab you want it in. Steps replay with synthetic
+input — some sites may reject it. A run survives a relay restart, and navigation steps recorded during a demo are
+assertions: replay checks the URL rather than navigating again.
+
+**Limitations.** Steps from iframes are recorded but marked incomplete and never replayed (main-frame only in this
+version), and multiple-select dropdowns aren't replayable. A macro replays only the recorded kinds — it can't run
+arbitrary scripts. While a demo records, focusing a password field can wake the browser's password manager, which makes
+the browser drop the recording connection; steps after that moment aren't captured.
+
+Macros live in your browser's extension storage, private to this browser profile, and are never uploaded anywhere.
+Export from **Manage** writes a JSON file you can import elsewhere; export warns when a macro contains non-redacted
+values.
+
 ## Tools
 
 OpenCode, which composes tools in code mode, gets the plain tools. Every other MCP client gets `execute`, `status` and
@@ -266,6 +294,7 @@ OpenCode, which composes tools in code mode, gets the plain tools. Every other M
 | `emulate`, `webmcp` | Viewport, color scheme, user agent, geolocation and more; tools a page offers through WebMCP |
 | `tabs` | List, open or close tabs (`group` closes a whole group; an `id` names a tab for good, and opens it if it's missing) |
 | `handoff`, `demonstrate` | Ask you to do something only a person can do; ask you to show a flow while it records your steps |
+| `macros` | Save your demonstrated steps or the agent's recorded actions as named macros, list, get and delete them; replay them from the Macro Panel without an agent |
 | `settings`, `status` | Read or change your settings when you ask; the relay, browsers, pairing state and what to do next |
 | `execute` | For other clients: JavaScript with a Playwright-style `page`, `snapshot()`, `ref()`, `handoff()`, `state` and `browse.<tool>()`. Each result starts with the tab it ended in, to pass back as `tab` |
 
