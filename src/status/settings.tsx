@@ -50,6 +50,9 @@ const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(
 function Settings() {
   const relay = createRelay()
   const state = relay.state
+  // Resolve this ahead of a click so sidePanel.open() itself stays in the user-gesture handler.
+  let settingsWindowId: number | undefined
+  void chrome.tabs.getCurrent().then((tab) => { settingsWindowId = tab?.windowId })
 
   const [agentWindow, setAgentWindow] = createStored(AGENT_WINDOW_KEY, agentWindowPlacement)
   const [grouping, setGrouping] = createStored(AGENT_GROUPING_KEY, agentGrouping)
@@ -97,6 +100,23 @@ function Settings() {
           </a>
         }
       />
+      <div class="macro-settings-action">
+        <Button
+          variant="neutral"
+          onClick={() => {
+            if (settingsWindowId === undefined) {
+              showToast({ title: "Could not open Macro Panel", description: "Use the extension icon context menu instead.", variant: "error" })
+              return
+            }
+            // Do not await or message the worker first: Chrome requires the opening call in this click gesture.
+            void chrome.sidePanel.open({ windowId: settingsWindowId }).catch(() =>
+              showToast({ title: "Could not open Macro Panel", description: "Use the extension icon context menu instead.", variant: "error" }),
+            )
+          }}
+        >
+          Open Macro Panel
+        </Button>
+      </div>
 
       <section class="card">
         <header class="card-head" data-state={state()?.status ?? "connecting"}>

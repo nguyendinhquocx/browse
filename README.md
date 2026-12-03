@@ -12,7 +12,7 @@ Agents get a `browse` MCP server. They open tabs in the background, read pages, 
 capture network traffic and record the screen, in tabs grouped out of your way. When it's your turn (a login, a 2FA
 prompt, a payment), they hand the tab back to you and continue once you click **Continue**.
 
-It works in Chrome, Edge, Brave, Arc, Helium, Vivaldi, Opera and Chromium.
+It works in Chrome, Edge, Brave, Arc, Helium, Vivaldi, Opera and Chromium. Right-click the browse toolbar icon to open the Macro Panel for saved browser flows.
 
 ## Install
 

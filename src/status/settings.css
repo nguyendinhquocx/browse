@@ -9,6 +9,12 @@
   letter-spacing: -0.04px;
 }
 
+.macro-settings-action {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+
 .card {
   margin-top: 24px;
   border: 0.5px solid var(--v2-border-border-muted);
