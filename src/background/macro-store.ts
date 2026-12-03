@@ -83,6 +83,44 @@ export async function save(macro: unknown): Promise<MacroRecord> {
   })
 }
 
+/** Imports every macro or none: ids are checked against the batch and the live store, and the caps against the
+ * merged store, all inside one mutation — a mid-import failure writes nothing, so a retry can't hit duplicates. */
+export async function saveAll(macros: unknown[]): Promise<number> {
+  const records = macros.map((macro) => macroFromJson(macro))
+  return enqueue(async () => {
+    const store = await readStore()
+    const batchIds = new Set<string>()
+    for (const record of records) {
+      if (batchIds.has(record.id)) throw new Error(`Duplicate macro id in the import batch: ${record.id}`)
+      batchIds.add(record.id)
+    }
+    const liveIds = new Set(store.macros.map((existing) => existing.id))
+    for (const id of batchIds)
+      if (liveIds.has(id)) throw new Error(`Duplicate macro id: ${id}. Delete or rename the existing macro before importing.`)
+    const kept = store.macros.filter((existing) => !batchIds.has(existing.id))
+    const next = checked({ version: 1, macros: sorted([...kept, ...records]) })
+    await writeStore(next)
+    return records.length
+  })
+}
+
+/** Replaces one step against the latest record, inside the queue — a draft saved while the macro was deleted or
+ * edited elsewhere refuses instead of restoring a stale snapshot over newer data. */
+export async function updateStep(macroId: string, stepIndex: number, step: unknown): Promise<MacroRecord> {
+  return enqueue(async () => {
+    const store = await readStore()
+    const current = store.macros.find((existing) => existing.id === macroId)
+    if (!current) throw new Error("This macro was deleted while you were editing. Reload the manager page.")
+    if (stepIndex < 0 || stepIndex >= current.steps.length) throw new Error(`Step ${stepIndex + 1} no longer exists in this macro`)
+    const steps = current.steps.slice()
+    steps[stepIndex] = step as (typeof current.steps)[number]
+    const record = macroFromJson({ ...current, steps })
+    const next = checked({ version: 1, macros: sorted(store.macros.map((existing) => (existing.id === macroId ? record : existing))) })
+    await writeStore(next)
+    return record
+  })
+}
+
 /** Every macro, newest first. */
 export async function list(): Promise<MacroRecord[]> {
   return [...(await readStore()).macros].sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))

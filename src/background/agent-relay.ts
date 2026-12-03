@@ -53,7 +53,7 @@ import {
 const PROBE_TIMEOUT_MS = 3_000
 import { installPopupAdoption } from "./agent-relay/popups"
 import { macroRecordStatusFromJson, type MacroRecordStatus } from "../agent-relay/protocol"
-import { MacroStore } from "./macro-store"
+import { MacroStore, recordState } from "./macro-store"
 import { DebuggerHub } from "./debugger-hub"
 import { DebuggingBarNotice } from "./debugging-bar-notice"
 import { HandoffNotice } from "./handoff-notice"
@@ -240,25 +240,39 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   // relay answers `{id, result}` on the same socket; ids come from this counter so they can't collide with the
   // relay's own command ids, whose answers route through commands.handle instead.
   let probeSeq = 0
-  const statusProbes = new Map<number, (status: MacroRecordStatus | undefined) => void>()
+  const statusProbes = new Map<number, { resolve: (status: MacroRecordStatus | undefined) => void; timer: ReturnType<typeof setTimeout> }>()
 
-  /** Asks the relay what its record session is doing (extension.rs `macros.status`), and remembers the answer so the
-   * reconnect comparison (`recordState`) can tell an active recording from a lost one. `undefined` when the relay is
-   * offline or too slow — the last remembered status keeps showing, never a made-up one. */
+  const settleProbe = (id: number, status: MacroRecordStatus | undefined) => {
+    const probe = statusProbes.get(id)
+    if (!probe) return
+    clearTimeout(probe.timer)
+    statusProbes.delete(id)
+    probe.resolve(status)
+  }
+
+  /** Asks the relay what its record session is doing (extension.rs `macros.status`), and remembers the answer — but
+   * only an answer that makes sense against what was remembered (`recordState`): a relay that never recorded anything
+   * answers `lost`, and writing that over an empty store would make the panel claim a recording was lost that never
+   * existed. `undefined` when the relay is offline or too slow — the last remembered status keeps showing, never a
+   * made-up one. */
   const queryRecordStatus = async (): Promise<MacroRecordStatus | undefined> => {
     const current = open()
     if (!current || current.readyState !== WebSocket.OPEN || status !== "connected") return undefined
     const id = ++probeSeq
-    const answer = new Promise<MacroRecordStatus | undefined>((resolve) => {
-      statusProbes.set(id, resolve)
-      setTimeout(() => {
-        if (statusProbes.delete(id)) resolve(undefined)
-      }, PROBE_TIMEOUT_MS)
+    const answer = new Promise<unknown>((resolve) => {
+      const timer = setTimeout(() => settleProbe(id, undefined), PROBE_TIMEOUT_MS)
+      statusProbes.set(id, { resolve, timer })
     })
     send({ id, method: "macros.status", params: {} })
-    const value = macroRecordStatusFromJson(await answer)
-    if (value) void MacroStore.noteRecordStatus(value)
-    return value
+    const envelope = await answer
+    // The wire envelope is `{id, result}` (or `{id, error}`) — the status itself is the `result` member.
+    const live = macroRecordStatusFromJson(isJsonObject(envelope) && !("error" in envelope) ? envelope.result : undefined)
+    if (live) {
+      const remembered = await MacroStore.readRecordStatus()
+      const meaningful = live.state !== "lost" || recordState(remembered, live) === "lost"
+      if (meaningful) void MacroStore.noteRecordStatus(live)
+    }
+    return live
   }
 
   const forget = (tabId: number) => {
@@ -520,18 +534,15 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
             if (!isJsonObject(parsed)) return undefined
             const id = parsed.id
             if (typeof id === "number" && !("method" in parsed) && statusProbes.has(id))
-              return { id, body: parsed as MacroRecordStatus }
+              return { id, result: parsed.result }
           } catch {
             /* not JSON: commands.handle reports it */
           }
           return undefined
         })()
         if (probe) {
-          const resolve = statusProbes.get(probe.id)
-          statusProbes.delete(probe.id)
-          // Validated as a MacroRecordStatus by the caller (macroRecordStatusFromJson); anything malformed just
-          // resolves undefined there.
-          resolve?.(probe.body)
+          // The status is the envelope's `result` member; validate there, so a relay error answer resolves undefined.
+          settleProbe(probe.id, isJsonObject(probe.result) ? (probe.result as MacroRecordStatus) : undefined)
           return
         }
         void commands.handle(current, event.data)
@@ -544,6 +555,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     current.onclose = (event) => {
       clearTimeout(timeout)
       current.onopen = current.onmessage = current.onclose = null
+      // A dead socket can't answer a pending probe; settle them now so nothing waits out its timeout.
+      for (const id of [...statusProbes.keys()]) settleProbe(id, undefined)
       if (socket !== current) return
       socket = undefined
       connectedAt = undefined

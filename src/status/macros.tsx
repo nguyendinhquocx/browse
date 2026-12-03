@@ -52,9 +52,14 @@ function MacrosPage() {
     }
   }
 
+  const statusPoll = { current: false }
   const refreshStatus = async () => {
+    // Single-flight like the Side Panel's refresh: overlapping rounds would queue behind a slow status call.
+    if (statusPoll.current) return
+    statusPoll.current = true
     try { setStatus(await request<UiStatus>("status")) }
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    finally { statusPoll.current = false }
   }
 
   const focusDeepLink = () => {
@@ -148,7 +153,9 @@ function MacrosPage() {
         seen.add(record.id)
       }
       if (records.length === 0) throw new Error("The import file contains no macros.")
-      for (const record of records) await request("save", { macro: record })
+      // One atomic mutation: duplicate ids (against the batch and the live store) and the caps are checked before
+      // anything is written, so a mid-import failure can't leave a partial import behind.
+      await request<{ imported: number }>("save-all", { macros: records })
       setNotice(`Imported ${records.length} macro${records.length === 1 ? "" : "s"}.`)
       await load()
     } catch (cause) {
@@ -182,7 +189,9 @@ function MacrosPage() {
     steps[stepIndex] = updated
     setSavingKey(key); setError(""); setNotice("")
     try {
-      const saved = await request<{ macro: MacroRecord }>("save", { macro: { ...macro, steps } })
+      // Written inside the store's mutation queue against the latest record — a concurrent delete or an edit from the
+      // relay side is not silently overwritten (an absent macro refuses the write).
+      const saved = await request<{ macro: MacroRecord }>("update-step", { macroId: macro.id, stepIndex, step: updated })
       setMacros((current) => current.map((entry) => entry.id === saved.macro.id ? saved.macro : entry))
       cancelDraft(key)
       setNotice("Step saved. Running the macro again starts at step 1 and may repeat side effects.")

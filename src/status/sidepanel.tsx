@@ -15,6 +15,7 @@ type Replay = {
   status?: "running" | "waiting-input" | "interrupted" | "complete" | "failed"
   idle?: boolean
   reason?: string
+  tabId?: number
 }
 type MacroStatus = { relay?: string; recording?: MacroRecordStatus; replay?: Replay }
 
@@ -48,7 +49,12 @@ function SidePanel() {
     }
   }
 
+  const refreshing = { current: false }
   const refresh = async () => {
+    // Single-flight: a poll that lands while the previous round is still out would queue another status call behind
+    // it (and behind a slow probe on an older relay) and could apply responses out of order.
+    if (refreshing.current) return
+    refreshing.current = true
     try {
       const next = await request<MacroStatus>("status")
       setStatus(next)
@@ -56,6 +62,8 @@ function SidePanel() {
       setStatus((current) => ({ ...current, replay: progress?.idle ? undefined : progress }))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      refreshing.current = false
     }
   }
 
@@ -109,7 +117,9 @@ function SidePanel() {
   const relayLabel = () => relay.state()?.status === "connected" ? "Connected" : "Disconnected"
   const recordingLabel = () => {
     if (recording()?.state === "active") return `Recording · ${recording()?.stepCount ?? 0} steps`
-    if (recording()?.state === "lost") return "Recording lost"
+    if (recording()?.state === "lost") return "Recording lost (relay restarted)"
+    if (recording()?.state === "stopped") return "Idle"
+    if (recording()?.state === "disconnected") return "Recording · waiting for browser"
     return recording()?.state === "unknown" ? "Recording status unavailable" : "Idle"
   }
   const replayLabel = () => {
@@ -193,6 +203,11 @@ function SidePanel() {
               <div class="macro-actions">
                 <Button variant="neutral" onClick={() => void continueRun()}>Continue</Button>
                 <Button variant="neutral" onClick={() => void stopRun()}>Stop</Button>
+                <Show when={currentReplay()?.tabId !== undefined}>
+                  <Button variant="neutral" aria-label="Switch to the replay tab" onClick={() => void request("open-tab", { tabId: currentReplay()?.tabId })}>
+                    Open replay tab
+                  </Button>
+                </Show>
               </div>
             </Show>
             <Show when={running() || interrupted()}><Button variant="neutral" onClick={() => void stopRun()}>Stop</Button></Show>

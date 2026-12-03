@@ -245,22 +245,25 @@ export function macroFromJson(value: unknown): MacroRecord {
   }
 }
 
-/** What a record session is doing right now, as the relay reports it (`macros.status`). `unknown` is what the
- * extension answers on its own while the relay's record session state is not wired yet (T3). */
+/** What a record session is doing right now, as the relay reports it (`macros.status`, macros.rs `status_for_store`):
+ * `active` while capturing, `stopped` after record-off, `disconnected` while the target browser is offline, `lost`
+ * after a relay restart (or when it has never seen a session — compare identities before showing that), and
+ * `unknown` is what the extension answers on its own while no live answer is available. */
 export type MacroRecordStatus = {
-  readonly state: "active" | "lost" | "unknown"
+  readonly state: "active" | "lost" | "stopped" | "disconnected" | "unknown"
   readonly relayInstanceId?: string
   readonly sessionId?: string
   readonly stepCount: number
 }
 
+const RECORD_STATES = new Set(["active", "lost", "stopped", "disconnected", "unknown"])
+
 export function macroRecordStatusFromJson(value: unknown): MacroRecordStatus | undefined {
   if (!isJsonObject(value)) return undefined
   const state = value.state
-  if (typeof value.stepCount !== "number" || (state !== "active" && state !== "lost" && state !== "unknown"))
-    return undefined
+  if (typeof value.stepCount !== "number" || typeof state !== "string" || !RECORD_STATES.has(state)) return undefined
   return {
-    state,
+    state: state as MacroRecordStatus["state"],
     stepCount: value.stepCount,
     ...(typeof value.relayInstanceId === "string" ? { relayInstanceId: value.relayInstanceId } : {}),
     ...(typeof value.sessionId === "string" ? { sessionId: value.sessionId } : {}),

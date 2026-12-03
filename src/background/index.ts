@@ -124,14 +124,35 @@ async function macroUi(message: unknown): Promise<unknown> {
       if (typeof params.id !== "string") throw new Error("Macro id is required")
       await MacroStore.remove(params.id)
       return { deleted: true }
-    case "status":
+    case "status": {
       // Live answer first (the Side Panel polls this); the remembered value covers a relay that is offline or too
-      // slow, so the panel shows "unavailable" instead of pretending to know.
-      return {
-        relay: agents.state().status,
-        recording: (await agents.queryRecordStatus()) ?? (await MacroStore.readRecordStatus()),
-        replay: await MacroReplay.progress(),
-      }
+      // slow, so the panel shows "unavailable" instead of pretending to know. Progress runs beside the probe — an
+      // older relay without the macros.status answer must not stall the replay badge by its probe timeout.
+      const [recording, replay] = await Promise.all([
+        agents.queryRecordStatus().then((live) => live ?? MacroStore.readRecordStatus()),
+        MacroReplay.progress(),
+      ])
+      return { relay: agents.state().status, recording, replay }
+    }
+    case "save-all": {
+      if (!Array.isArray(params.macros)) throw new Error("macros must be an array")
+      return { imported: await MacroStore.saveAll(params.macros) }
+    }
+    case "update-step": {
+      if (typeof params.macroId !== "string" || typeof params.stepIndex !== "number" || !isJsonObject(params.step))
+        throw new Error("macroId, stepIndex and step are required")
+      return { macro: await MacroStore.updateStep(params.macroId, params.stepIndex, params.step) }
+    }
+    case "open-tab": {
+      // The waiting-input helper: bring the replay tab forward so the user knows where to type. A closed tab just
+      // reports missing — the message tells the user to run again.
+      if (typeof params.tabId !== "number") throw new Error("tabId is required")
+      const tab = await chrome.tabs.get(params.tabId).catch(() => undefined)
+      if (!tab) throw new Error("The replay tab is closed. Run the macro again.")
+      await chrome.tabs.update(params.tabId, { active: true })
+      if (tab.windowId !== undefined) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
+      return { opened: true }
+    }
     case "run":
       switch (macroRunActionFromJson(params)) {
         case "start":

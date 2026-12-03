@@ -282,4 +282,53 @@ describe("record status (macros.status skeleton)", () => {
     expect(MacroStore.recordState(expected, { state: "lost", stepCount: 0 })).toBe("lost")
     expect(MacroStore.recordState({ state: "unknown", stepCount: 0 }, { state: "active", relayInstanceId: "relay-1", sessionId: "ses-1", stepCount: 1 })).toBe("unknown")
   })
+
+  test("the wire envelope's `result` member parses, and the relay's extended states do too", () => {
+    // What the Rust relay actually answers on the socket: `{id, result: {state, ...}}` (extension.rs macros.status).
+    const envelope = { id: 7, result: { relayInstanceId: "r1", sessionId: "s1", state: "active", stepCount: 4 } }
+    expect(macroRecordStatusFromJson((envelope as { result: unknown }).result)).toEqual({
+      state: "active",
+      stepCount: 4,
+      relayInstanceId: "r1",
+      sessionId: "s1",
+    })
+    // The envelope itself is NOT a status (no top-level state/stepCount) — parsing it must fail, not silently pass.
+    expect(macroRecordStatusFromJson(envelope)).toBeUndefined()
+    // Relay-side states the panel understands: after record-off and while the target browser is offline.
+    expect(macroRecordStatusFromJson({ state: "stopped", stepCount: 2 })).toEqual({ state: "stopped", stepCount: 2 })
+    expect(macroRecordStatusFromJson({ state: "disconnected", stepCount: 5, relayInstanceId: "r", sessionId: "s" })).toEqual({
+      state: "disconnected",
+      stepCount: 5,
+      relayInstanceId: "r",
+      sessionId: "s",
+    })
+    expect(macroRecordStatusFromJson({ id: 7, error: "boom" })).toBeUndefined()
+  })
+
+  test("saveAll imports every macro or none — a bad batch writes nothing", async () => {
+    await reset()
+    const first = macro()
+    const second = macro()
+    expect(await MacroStore.saveAll([first, second])).toBe(2)
+    expect((await MacroStore.list()).length).toBe(2)
+    // A duplicate against the live store refuses before any write: the store keeps exactly the 2 imported macros.
+    await expect(MacroStore.saveAll([macro(), { ...first }])).rejects.toThrow(new RegExp(`Duplicate macro id: ${first.id}`))
+    expect((await MacroStore.list()).length).toBe(2)
+    // A duplicate inside the batch also refuses atomically.
+    const shared = macro()
+    await expect(MacroStore.saveAll([shared, { ...shared }])).rejects.toThrow(/Duplicate macro id in the import batch/)
+    expect((await MacroStore.list()).length).toBe(2)
+  })
+
+  test("updateStep writes against the latest record and refuses an absent macro", async () => {
+    await reset()
+    const saved = await MacroStore.save(macro({ name: "Edit me" }))
+    const updated = await MacroStore.updateStep(saved.id, 0, { kind: "click", selectorCandidates: [{ type: "css", value: "#new" }], frame: "main" })
+    expect(updated.steps[0]).toMatchObject({ selectorCandidates: [{ type: "css", value: "#new" }] })
+    expect((await MacroStore.get(saved.id))?.steps[0]).toMatchObject({ selectorCandidates: [{ type: "css", value: "#new" }] })
+    // An out-of-range step refuses while the macro still exists; after a concurrent delete the write refuses too.
+    await expect(MacroStore.updateStep(saved.id, 9, { kind: "click", selectorCandidates: [], frame: "main" })).rejects.toThrow(/no longer exists/)
+    await MacroStore.remove(saved.id)
+    await expect(MacroStore.updateStep(saved.id, 0, { kind: "click", selectorCandidates: [], frame: "main" })).rejects.toThrow(/deleted while you were editing/)
+  })
 })
