@@ -1723,10 +1723,11 @@ impl TabDriver for CdpTabDriver {
         match self.capture_raw(shot.format, shot.quality, clip, beyond).await {
             Ok(bytes) => Ok(Image { bytes, format: shot.format, note: None }),
             Err(DriverError::Protocol(message))
-                if beyond
-                    && message.contains("Unable to capture screenshot")
-                    && let Some((x, y, w, h, s)) = clip =>
+                if beyond && message.contains("Unable to capture screenshot") && clip.is_some() =>
             {
+                // A let-chain in a match guard needs a newer rustc than the fork's build machines; keep the
+                // guard to the boolean test and unwrap with let-else here.
+                let Some((x, y, w, h, s)) = clip else { unreachable!("clip.is_some() guarded above") };
                 let stitched = self.capture_tiled(x, y, w, h, s).await.map_err(|error| {
                     DriverError::Protocol(format!(
                         "Chrome couldn't capture this screenshot ({message}; in tiles: {error}). Capture a clip or an element instead."
