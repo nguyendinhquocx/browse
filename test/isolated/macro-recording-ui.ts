@@ -51,6 +51,12 @@ tabsApi.sendMessage = async (_tabId: number, message: unknown) => {
 }
 
 await import("../../src/background/index")
+const { MacroActivity } = await import("../../src/background/macro/activity")
+
+async function waitForRecovery() {
+  for (let attempt = 0; attempt < 200 && MacroActivity.isRecoveryPending(); attempt++) await settle()
+  expect(MacroActivity.isRecoveryPending()).toBe(false)
+}
 
 type Reply = { error?: string } & Record<string, unknown>
 
@@ -90,6 +96,7 @@ let windowId: number
 let tabId: number
 
 async function setup(url = "https://example.com/form") {
+  await waitForRecovery()
   const win = await stub.chrome.windows.create({ url })
   windowId = win.id
   tabId = [...stub.state.tabs.values()].at(-1)!.id

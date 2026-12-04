@@ -8,7 +8,7 @@ import {
   macroSchemaVersion,
   parseExtensionCommand,
 } from "../src/agent-relay/protocol"
-import { MacroStore } from "../src/background/macro-store"
+import { MacroStore } from "../src/background/macro/store"
 
 // Task 1a (SPEC-2026-12-02): the macro store's CRUD, caps and mutation queue, and the new RPC methods' parse
 // skeletons. Storage is the shared chrome-stub's in-memory chrome.storage.local; a test-local patch makes set()

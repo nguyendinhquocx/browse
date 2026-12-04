@@ -2,7 +2,7 @@ import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid
 import { render } from "solid-js/web"
 import { Button } from "@opencode/ui/button"
 import { macroFromJson, type MacroRecord, type MacroRecordStatus } from "../agent-relay/protocol"
-import type { DirectState } from "../background/macro-recording"
+import type { DirectState } from "../background/macro/recording"
 import { applyColorScheme, createRelay } from "./ui"
 import { visibleReplay } from "./replay-state"
 import "./pages.css"
@@ -42,6 +42,8 @@ function SidePanel() {
   let windowId: number | undefined
   let nameField: HTMLInputElement | undefined
   let startButton: HTMLButtonElement | undefined
+  let stopButton: HTMLButtonElement | undefined
+  let restartButton: HTMLButtonElement | undefined
   let nameSyncedFor = ""
 
   const loadMacros = async () => {
@@ -179,13 +181,20 @@ function SidePanel() {
       setRecordBusy("")
     }
   }
-  const startRecording = () => void runRecord("record.start", {}, () => startButton?.scrollIntoView({ block: "nearest" }))
+  const startRecording = () => void runRecord("record.start", {}, () => {
+    // Ghi replaces itself with Starting controls; move focus to the next action, not the vanished entry button.
+    setTimeout(() => {
+      stopButton?.focus()
+      stopButton?.scrollIntoView({ block: "nearest" })
+    }, 50)
+  })
   const stopRecording = () =>
     void runRecord("record.stop", {}, () => {
-      // After a keyboard Stop the name field is the next thing the user edits.
+      // After a keyboard Stop the name is next; a zero-step draft has no name field, so focus Ghi lại instead.
       setTimeout(() => {
-        nameField?.focus()
-        nameField?.scrollIntoView({ block: "nearest" })
+        const next = nameField ?? restartButton
+        next?.focus()
+        next?.scrollIntoView({ block: "nearest" })
       }, 50)
     })
   const discardDraft = () => void runRecord("record.discard", {}, () => startButton?.focus())
@@ -249,6 +258,8 @@ function SidePanel() {
         onSave={() => void saveDraft()}
         nameFieldRef={(el) => (nameField = el)}
         startButtonRef={(el) => (startButton = el)}
+        stopButtonRef={(el) => (stopButton = el)}
+        restartButtonRef={(el) => (restartButton = el)}
       />
 
       <Show when={error()}>
@@ -356,6 +367,8 @@ function RecordSection(props: {
   onSave: () => void
   nameFieldRef: (el: HTMLInputElement) => void
   startButtonRef: (el: HTMLButtonElement) => void
+  stopButtonRef: (el: HTMLButtonElement) => void
+  restartButtonRef: (el: HTMLButtonElement) => void
 }) {
   const d = () => props.direct
   const phase = () => d()?.phase ?? "idle"
@@ -376,20 +389,20 @@ function RecordSection(props: {
       <Show when={phase() === "starting"}>
         <p class="macro-progress" role="status">Đang kết nối recorder trên tab{target() ? ` “${target()!.title}”` : ""}…</p>
         <div class="macro-actions">
-          <Button variant="neutral" onClick={() => props.onStop()} disabled={working()}>Bỏ</Button>
+          <Button ref={(el: HTMLButtonElement) => props.stopButtonRef(el)} variant="neutral" onClick={() => props.onDiscard()} disabled={working()}>Bỏ</Button>
         </div>
       </Show>
       <Show when={phase() === "recording"}>
         <p class="macro-progress" role="status">Đang ghi · {d()?.stepCount ?? 0} bước{target() ? ` · ${target()!.title}` : ""}</p>
         <div class="macro-actions">
-          <Button variant="neutral" onClick={() => props.onStop()} disabled={working()}>Dừng</Button>
+          <Button ref={(el: HTMLButtonElement) => props.stopButtonRef(el)} variant="neutral" onClick={() => props.onStop()} disabled={working()}>Dừng</Button>
           <Button variant="ghost" onClick={() => props.onDiscard()} disabled={working()}>Bỏ bản ghi</Button>
         </div>
       </Show>
       <Show when={phase() === "reconnecting"}>
         <p class="macro-progress" role="status">Đang nối lại trên cùng tab{target() ? ` “${target()!.title}”` : ""}…</p>
         <div class="macro-actions">
-          <Button variant="neutral" onClick={() => props.onStop()} disabled={working()}>Dừng</Button>
+          <Button ref={(el: HTMLButtonElement) => props.stopButtonRef(el)} variant="neutral" onClick={() => props.onStop()} disabled={working()}>Dừng</Button>
         </div>
       </Show>
       <Show when={draft()}>
@@ -403,7 +416,7 @@ function RecordSection(props: {
             <Show when={current().stepCount === 0}>
               <p class="macro-progress" role="status">Chưa ghi được bước nào.</p>
               <div class="macro-actions">
-                <Button variant="neutral" onClick={() => props.onRestart()} disabled={working()}>
+                <Button ref={(el: HTMLButtonElement) => props.restartButtonRef(el)} variant="neutral" onClick={() => props.onRestart()} disabled={working()}>
                   {busy("record.restart") ? "Đang bắt đầu…" : "Ghi lại"}
                 </Button>
                 <Button variant="ghost" onClick={() => props.onDiscard()} disabled={working()}>Bỏ bản ghi</Button>

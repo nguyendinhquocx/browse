@@ -1,8 +1,8 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test"
 import { installChrome, StubEvent, settle } from "./chrome-stub"
 import { macroSchemaVersion } from "../src/agent-relay/protocol"
-import { MacroStore } from "../src/background/macro-store"
-import { MacroActivity } from "../src/background/macro-activity"
+import { MacroStore } from "../src/background/macro/store"
+import { MacroActivity } from "../src/background/macro/activity"
 
 // T1 (SPEC-2026-12-04): the direct-recording engine. The recorder content script is stubbed at the message
 // boundary (init/stop answered, capture events driven by the test), storage is the shared chrome-stub, and
@@ -10,8 +10,8 @@ import { MacroActivity } from "../src/background/macro-activity"
 
 const stub = installChrome()
 
-const { MacroRecording } = await import("../src/background/macro-recording")
-const { MacroReplay } = await import("../src/background/macro-replay")
+const { MacroRecording } = await import("../src/background/macro/recording")
+const { MacroReplay } = await import("../src/background/macro/replay")
 // The navigation/new-tab/tab-closed boundaries are registered by index.ts in the real worker.
 MacroRecording.watchTargets()
 
@@ -29,11 +29,12 @@ const tabs = stub.chrome.tabs as unknown as {
 }
 const originalSendMessage = tabs.sendMessage
 let stopReply: { flushed: number; pending: number } = { flushed: 0, pending: 0 }
+let frameStopReplies = new Map<number, { flushed: number; pending: number }>()
 let initFails = false
-tabs.sendMessage = async (tabId: number, message: unknown) => {
+tabs.sendMessage = async (tabId: number, message: unknown, options?: { frameId?: number }) => {
   const action = (message as { action?: string }).action
   if (action === "macro.record.init") return initFails ? { ok: false, error: "không arm được" } : { ok: true }
-  if (action === "macro.record.stop") return stopReply
+  if (action === "macro.record.stop") return frameStopReplies.get(options?.frameId ?? 0) ?? stopReply
   return await originalSendMessage(tabId, message)
 }
 afterAll(() => {
@@ -76,7 +77,7 @@ function ready(href: string, from = sender(), session = sessionId) {
   return MacroRecording.onRecorderMessage({ action: "macro.record", sessionId: session, type: "ready", href, title: "New" }, from, respond)
 }
 
-const commit = (details: { tabId?: number; frameId?: number; url?: string } = {}) =>
+const commit = (details: { tabId?: number; frameId?: number; url?: string; transitionType?: string } = {}) =>
   ((stub.chrome as unknown as { webNavigation: { onCommitted: StubEvent } }).webNavigation.onCommitted).emit({
     tabId: targetTabId,
     frameId: 0,
@@ -91,6 +92,7 @@ async function setup(overrides: { url?: string; lent?: boolean } = {}) {
   accessLevelCalls = []
   initFails = false
   stopReply = { flushed: 0, pending: 0 }
+  frameStopReplies = new Map()
   const win = await stub.chrome.windows.create({ url: overrides.url ?? "https://example.com/form" })
   const tab = [...stub.state.tabs.values()].at(-1)!
   targetTabId = tab.id
@@ -210,6 +212,10 @@ describe("direct recording: event validation", () => {
     event(click("#a"), 1, "e1", sessionId, sender(targetTabId, "not-the-extension"))
     await settle()
     expect((await draftOf())?.steps.length ?? 0).toBe(0)
+    // An unarmed frame in the same tab is also rejected (sender.frameId is a Chrome-provided boundary).
+    event(click("#a"), 1, "frame-event", sessionId, { ...sender(), frameId: 3 } as chrome.runtime.MessageSender)
+    await settle()
+    expect((await draftOf())?.steps.length ?? 0).toBe(0)
     // A real-looking event from another tab is rejected.
     const other = await stub.chrome.tabs.create({ url: "https://else.example/", windowId: (await lastWindow()).id })
     event(click("#a"), 1, "e1", sessionId, sender(other.id!))
@@ -279,6 +285,10 @@ describe("direct recording: event validation", () => {
     // The loss sentinel sits at the hole; the event that did arrive is still captured after it.
     expect(draft?.steps.map((step) => step.kind)).toEqual(["click", "unsupported", "click"])
     expect(draft?.incomplete?.reasons).toContain("Một thao tác bị mất khi gửi tới nền")
+    event(click("#fourth"), 4, "e4")
+    await settle()
+    const afterGap = await draftOf()
+    expect(afterGap?.steps.map((step) => step.kind)).toEqual(["click", "unsupported", "click", "click"])
     await MacroRecording.discard()
   })
 
@@ -299,26 +309,39 @@ describe("direct recording: event validation", () => {
   })
 
   test("sub-frame capture (iframes), new tabs, file inputs and multi-selects land as unsupported sentinels", async () => {
-    await started()
-    // The sub-frame recorder reports the interaction itself as an unsupported step (frame: "main" by schema).
-    event({ kind: "unsupported", reason: "Thao tác bên trong iframe không chạy lại được", frame: "main" }, 1, "s1")
-    event({ kind: "unsupported", reason: "Chọn file không chạy lại được", frame: "main" }, 2, "s2")
-    event({ kind: "unsupported", reason: "Chọn nhiều lựa chọn cùng lúc không chạy lại được", frame: "main" }, 3, "s3")
-    await settle()
-    let draft = await draftOf()
-    expect(draft?.steps.filter((step) => step.kind === "unsupported").length).toBe(3)
-    expect(draft?.incomplete?.reasons.length).toBeGreaterThanOrEqual(1)
-    // A click that opened a new tab is caught by the worker itself, from the opener relationship.
-    const win = await lastWindow()
-    const created = stub.chrome.tabs as unknown as { onCreated: StubEvent }
-    const opener = await stub.chrome.tabs.create({ windowId: win.id, url: "https://popup.example/" })
-    Object.defineProperty(opener, "openerTabId", { value: targetTabId })
-    created.onCreated.emit(opener)
-    await settle()
-    draft = await draftOf()
-    expect(draft?.steps.some((step) => step.kind === "unsupported")).toBe(true)
-    expect(draft?.incomplete?.reasons).toContain("Thao tác mở tab/cửa sổ mới không chạy lại được")
-    await MacroRecording.discard()
+    const webNavigation = (stub.chrome as unknown as { webNavigation: { getAllFrames: (options: { tabId: number }) => Promise<unknown[]> } }).webNavigation
+    const originalFrames = webNavigation.getAllFrames
+    webNavigation.getAllFrames = async () => [
+      { frameId: 0, url: "https://example.com/form" },
+      { frameId: 3, url: "https://embed.example/frame" },
+    ]
+    try {
+      await started()
+      // Main and subframe use independent sequences; the frame-3 sentinel is covered only after that frame was armed.
+      event(click("#main"), 1, "main-1")
+      const onSubFrame = sender(targetTabId) as chrome.runtime.MessageSender & { frameId: number }
+      Object.defineProperty(onSubFrame, "frameId", { value: 3 })
+      event({ kind: "unsupported", reason: "Thao tác bên trong iframe không chạy lại được", frame: "main" }, 1, "sub-1", sessionId, onSubFrame, respond)
+      event({ kind: "unsupported", reason: "Chọn file không chạy lại được", frame: "main" }, 2, "main-2")
+      event({ kind: "unsupported", reason: "Chọn nhiều lựa chọn cùng lúc không chạy lại được", frame: "main" }, 3, "main-3")
+      await settle()
+      let draft = await draftOf()
+      expect(draft?.steps.filter((step) => step.kind === "unsupported").length).toBe(3)
+      expect(draft?.incomplete?.reasons.length).toBeGreaterThanOrEqual(1)
+      // A click that opened a new tab is caught by the worker itself, from the opener relationship.
+      const win = await lastWindow()
+      const created = stub.chrome.tabs as unknown as { onCreated: StubEvent }
+      const opener = await stub.chrome.tabs.create({ windowId: win.id, url: "https://popup.example/" })
+      Object.defineProperty(opener, "openerTabId", { value: targetTabId })
+      created.onCreated.emit(opener)
+      await settle()
+      draft = await draftOf()
+      expect(draft?.steps.some((step) => step.kind === "unsupported")).toBe(true)
+      expect(draft?.incomplete?.reasons).toContain("Thao tác mở tab/cửa sổ mới không chạy lại được")
+      await MacroRecording.discard()
+    } finally {
+      webNavigation.getAllFrames = originalFrames
+    }
   })
 })
 
@@ -328,7 +351,7 @@ describe("direct recording: navigation ordering", () => {
     event(click("#go"), 1, "e1")
     await settle()
     // The click navigates: the main frame commits, the worker goes Reconnecting and re-injects.
-    commit({ url: "https://example.com/next" })
+    commit({ url: "https://example.com/next", transitionType: "link" })
     await settle()
     expect((await MacroRecording.status()).phase).toBe("reconnecting")
     ready("https://example.com/next")
@@ -341,10 +364,42 @@ describe("direct recording: navigation ordering", () => {
     await MacroRecording.discard()
   })
 
+  test("SPA history navigation after a durable click is recorded as an assert without reconnecting", async () => {
+    await started()
+    event(click("#route"), 1, "e1")
+    await settle()
+    ;((stub.chrome as unknown as { webNavigation: { onHistoryStateUpdated: StubEvent } }).webNavigation.onHistoryStateUpdated).emit({
+      tabId: targetTabId,
+      frameId: 0,
+      url: "https://example.com/app/settings",
+      transitionType: "link",
+    })
+    await settle()
+    const draft = await draftOf()
+    expect(draft?.steps.map((step) => step.kind)).toEqual(["click", "navigation"])
+    expect((draft?.steps[1] as { mode?: string }).mode).toBe("assert")
+    expect((await MacroRecording.status()).phase).toBe("recording")
+    await MacroRecording.discard()
+  })
+
+  test("an unrelated typed/address-bar navigation after an older click is not falsely attributed to that click", async () => {
+    await started()
+    event(click("#no-navigation"), 1, "e1")
+    await settle()
+    commit({ url: "https://example.com/typed-target", transitionType: "typed" })
+    await settle()
+    ready("https://example.com/typed-target")
+    await settle()
+    const draft = await draftOf()
+    expect(draft?.steps.map((step) => step.kind)).toEqual(["click", "unsupported"])
+    expect(draft?.incomplete?.reasons).toContain("Một thao tác gây điều hướng bị mất khi ghi")
+    await MacroRecording.discard()
+  })
+
   test("a navigation whose trigger was lost before the worker received it becomes a sentinel at the boundary", async () => {
     await started()
     // No ACKed trigger: the landing is a loss, made loud before anything else is captured there.
-    commit({ url: "https://example.com/mystery" })
+    commit({ url: "https://example.com/mystery", transitionType: "typed" })
     await settle()
     ready("https://example.com/mystery")
     await settle()
@@ -369,6 +424,28 @@ describe("direct recording: Stop / Discard / Save", () => {
     expect((await draftOf())?.steps.length).toBe(1)
     expect(answers.at(-1)?.ok).toBe(false)
     expect(MacroActivity.directRecordingTarget()).toBeUndefined()
+  })
+
+  test("Stop aggregates every armed frame; a hidden iframe queue loss cannot look complete", async () => {
+    const webNavigation = (stub.chrome as unknown as { webNavigation: { getAllFrames: (options: { tabId: number }) => Promise<unknown[]> } }).webNavigation
+    const originalFrames = webNavigation.getAllFrames
+    webNavigation.getAllFrames = async () => [
+      { frameId: 0, url: "https://example.com/form" },
+      { frameId: 3, url: "https://embed.example/frame" },
+    ]
+    try {
+      await started()
+      event(click("#one"), 1, "e1")
+      await settle()
+      frameStopReplies.set(0, { flushed: 1, pending: 0 })
+      frameStopReplies.set(3, { flushed: 0, pending: 1 })
+      await MacroRecording.stop()
+      const draft = await draftOf()
+      expect(draft?.incomplete?.reasons).toContain("Có thao tác chưa được xác nhận khi dừng ghi")
+      expect(draft?.steps.some((step) => step.kind === "unsupported")).toBe(true)
+    } finally {
+      webNavigation.getAllFrames = originalFrames
+    }
   })
 
   test("an unconfirmed stop drain becomes a loss sentinel instead of a clean macro", async () => {
@@ -549,6 +626,16 @@ describe("direct recording: caps and recovery", () => {
 })
 
 describe("direct recording: atomicity against replay, lend and agent commands", () => {
+  test("simultaneous direct Start and replay Start have one global winner before either awaits tab work", async () => {
+    await MacroStore.save({ schemaVersion: macroSchemaVersion, id: "race-run", name: "Race", createdAt: 1, startUrl: "https://example.com/", steps: [click("#x")] })
+    await setup()
+    const [direct, replay] = await Promise.allSettled([MacroRecording.start({}), MacroReplay.start("race-run")])
+    expect(direct.status).toBe("fulfilled")
+    expect(replay.status).toBe("rejected")
+    expect((replay as PromiseRejectedResult).reason.message).toContain("Đang ghi macro trực tiếp")
+    await MacroRecording.discard()
+  })
+
   test("an active replay Start blocks a direct Start, and vice versa — one winner, the other gets the reason", async () => {
     await MacroStore.save({ schemaVersion: macroSchemaVersion, id: "run-me", name: "Run me", createdAt: 1, startUrl: "https://example.com/", steps: [click("#x")] })
     await stub.chrome.windows.create({ url: "https://example.com/" })
@@ -566,6 +653,7 @@ describe("direct recording: atomicity against replay, lend and agent commands", 
   test("a tab owned by the direct recorder rejects agent commands and toolbar lends; other tabs stay open to agents", async () => {
     await started()
     expect(MacroActivity.tabBlockedReason(targetTabId)).toContain("ghi macro trực tiếp")
+    expect("reason" in MacroActivity.reserveAgentTab(targetTabId)).toBe(true)
     const other = await stub.chrome.tabs.create({ url: "https://else.example/", windowId: (await lastWindow()).id })
     expect(MacroActivity.tabBlockedReason(other.id!)).toBeUndefined()
     await MacroRecording.stop()

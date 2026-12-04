@@ -1,8 +1,8 @@
-export * as MacroReplay from "./macro-replay"
-import { isJsonObject, macroUrlMatches, type JsonObject, type MacroRecord, type MacroStep } from "../agent-relay/protocol"
-import { MacroStore } from "./macro-store"
-import { MacroActivity } from "./macro-activity"
-import { sleep, text, TIMED_OUT, withTimeout } from "./agent-relay/wire"
+export * as MacroReplay from "./replay"
+import { isJsonObject, macroUrlMatches, type JsonObject, type MacroRecord, type MacroStep } from "../../agent-relay/protocol"
+import { MacroStore } from "./store"
+import { MacroActivity } from "./activity"
+import { sleep, text, TIMED_OUT, withTimeout } from "../agent-relay/wire"
 
 // [browse-macro] The replay engine (SPEC-2026-12-02, Task 4). Runs a saved macro in a fresh tab, one step at a
 // time, with a durable write-ahead marker in chrome.storage.local (`macroRunState`): before any effect may be
@@ -468,6 +468,10 @@ export async function start(macroId: string): Promise<RunState> {
     throw new Error(
       `Macro “${macro.name}” không chạy lại được: bước ${stuck + 1} chưa được ghi đủ (${(macro.steps[stuck] as { reason: string }).reason}). Hãy ghi lại.`,
     )
+  // Defensive check before writing a run marker or opening a tab: older agent-recording paths can carry
+  // incomplete.reasons without an unsupported step, and the manager's disabled button is not a security boundary.
+  if (macro.incomplete?.reasons.length)
+    throw new Error(`Macro “${macro.name}” chưa hoàn chỉnh (${macro.incomplete.reasons.join("; ")}). Hãy ghi lại macro.`)
 
   const runId = crypto.randomUUID()
   const session = beginSession(runId)
@@ -624,6 +628,6 @@ export async function recover(): Promise<void> {
   }
 }
 
-// Recovery runs when the worker first loads — after a browser restart or an MV3 suspend mid-run, waking up reads
-// the marker and either continues safely or marks the run Interrupted for the user.
-void recover().catch(() => undefined)
+// The worker entry point runs recover() explicitly inside its shared recovery sequence, before opening the
+// MacroActivity gate. Keeping boot orchestration out of this module prevents replay and direct-recording markers
+// from racing to claim the one global macro lease during ES-module import.

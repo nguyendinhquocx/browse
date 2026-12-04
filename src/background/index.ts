@@ -6,10 +6,14 @@ import { AGENT_DIAGNOSTICS, STATUS_PORT, type FromStatusPage, type ToStatusPage 
 import { createAgentRelay } from "./agent-relay"
 import { TabCleanup } from "./tab-cleanup"
 import { isJsonObject, macroRunActionFromJson } from "../agent-relay/protocol"
-import { MacroReplay } from "./macro-replay"
-import { MacroStore } from "./macro-store"
-import { MacroRecording } from "./macro-recording"
-import { MacroActivity } from "./macro-activity"
+import { MacroReplay } from "./macro/replay"
+import { MacroStore } from "./macro/store"
+import { MacroRecording } from "./macro/recording"
+import { MacroActivity } from "./macro/activity"
+
+// Open recovery-pending before creating the relay or registering user-triggered automation. Direct/replay starts,
+// toolbar lends and agent commands stay fail-closed until the persisted draft/session/replay/relay ownership hydrates.
+MacroActivity.beginRecovery()
 
 // Neutral by default; amber while an agent runs, blue while it waits for the user.
 const BADGE_COLORS: Record<string, string> = { default: "#3b3b3b", RUN: "#b45309", WAIT: "#2563eb" }
@@ -27,9 +31,12 @@ MacroRecording.watchTargets()
 // [browse-direct-recording] Recovery gate: the worker opens `recovery-pending` and stays there until the recording
 // draft/session marker and the relay's stored state have hydrated — nothing arms a capture or a replay on a stale
 // guess. MacroReplay's own marker recovery already runs under `duringRecovery` claims.
-void Promise.all([MacroRecording.recover().catch(() => undefined), agents.ready.catch(() => undefined)]).then(() =>
-  MacroActivity.finishRecovery(),
-)
+void (async () => {
+  await agents.ready
+  await MacroReplay.recover()
+  await MacroRecording.recover()
+  MacroActivity.finishRecovery()
+})().catch(() => undefined) // Any hydration error leaves the worker recovery gate closed (fail-closed).
 
 declare const __OPENCODE_BROWSER_TEST_HOOKS__: boolean
 // Test builds only (OPENCODE_BROWSER_TEST_HOOKS=1 when building): the stress harness clicks the toolbar button through

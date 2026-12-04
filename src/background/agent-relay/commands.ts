@@ -9,8 +9,8 @@ import {
   type PageStatus,
 } from "../../agent-relay/protocol"
 import { MUTE_TABS_KEY, muteTabs, type AgentRelayUpdate, type RelayAutoUpdate, type RelayOverrides } from "../../shared/protocol"
-import { MacroReplay } from "../macro-replay"
-import { MacroStore } from "../macro-store"
+import { MacroReplay } from "../macro/replay"
+import { MacroStore } from "../macro/store"
 import { AgentGroups } from "./groups"
 import { AgentWindow } from "./window"
 import { DebuggerHub } from "../debugger-hub"
@@ -83,8 +83,10 @@ export function createRelayCommands(deps: {
   readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
   /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
   readonly consumeCanceledUngroup: (tabId: number) => boolean
-  /** Why agents may not touch this tab right now (direct recording owns it), or undefined. */
-  readonly macroTabBlocked?: (tabId: number) => string | undefined
+  /** Reserve a target for an agent command synchronously, returning a release lease or a refusal reason. */
+  readonly reserveMacroTab?: (tabId: number) => { release: () => void } | { reason: string }
+  /** Ends the toolbar's pending-owner lock after its debugger.attach attempt has settled. */
+  readonly toolbarAttachSettled?: (tabId: number) => void
 }) {
   /** Each tab's page status deliveries, in order (see deliverPageStatus). */
   const pageDeliveries = new Map<number, Promise<void>>()
@@ -139,6 +141,8 @@ export function createRelayCommands(deps: {
         } catch (error) {
           if (clicked) void ToolbarNotice.failed(tabId, error)
           throw error
+        } finally {
+          deps.toolbarAttachSettled?.(tabId)
         }
         if (clicked) void ToolbarNotice.clear(tabId)
         deps.relayTabs.add(tabId)
@@ -355,7 +359,7 @@ export function createRelayCommands(deps: {
         // The relay's live answer is validated with macroRecordStatusFromJson before it is trusted.
         return await MacroStore.readRecordStatus()
       case "macros.run":
-        // The replay engine (macro-replay.ts) owns the durable marker and drives the steps; the panel polls
+        // The replay engine (macro/replay.ts) owns the durable marker and drives the steps; the panel polls
         // `progress`, `continue` confirms a waiting-input step the user typed by hand, `stop` ends the run.
         switch (macroRunActionFromJson(params)) {
           case "start":
@@ -395,22 +399,31 @@ export function createRelayCommands(deps: {
       }
     })()
     if (!command) return
-    // [browse-direct-recording] The direct-recording target is closed to agents: any command aimed at it is
-    // rejected up front, before its handler touches the tab.
-    const commandTab = typeof command.params?.tabId === "number" ? command.params.tabId : undefined
-    if (commandTab !== undefined) {
-      const blocked = deps.macroTabBlocked?.(commandTab)
-      if (blocked) {
-        deps.log.add("command.macroBlocked", { method: command.method, tabId: commandTab, reason: blocked })
-        current.send(JSON.stringify({ id: command.id, error: `Tab này đang được ghi macro trực tiếp nên agent không dùng được (${blocked})` }))
+    // [browse-direct-recording] Reserve every explicit target synchronously before the command awaits any tab/relay
+    // work. This is the other half of direct Start's per-tab lease: whichever owner wins first keeps the tab until
+    // its command settles; concurrent agent commands share an agent-owner count, but direct capture is exclusive.
+    const targetIds = new Set<number>()
+    if (typeof command.params?.tabId === "number") targetIds.add(command.params.tabId)
+    if (Array.isArray(command.params?.tabIds))
+      for (const tabId of command.params.tabIds) if (typeof tabId === "number") targetIds.add(tabId)
+    const claims: { release: () => void }[] = []
+    for (const tabId of targetIds) {
+      const claim = deps.reserveMacroTab?.(tabId)
+      if (claim && "reason" in claim) {
+        for (const held of claims) held.release()
+        deps.log.add("command.macroBlocked", { method: command.method, tabId, reason: claim.reason })
+        current.send(JSON.stringify({ id: command.id, error: `Tab này agent không dùng được: ${claim.reason}` }))
         return
       }
+      if (claim) claims.push(claim)
     }
     const begin = performance.now()
     const reply = await run(command, current).then(
       (result) => ({ id: command.id, result }),
       (error: unknown) => ({ id: command.id, error: text(error) }),
-    )
+    ).finally(() => {
+      for (const claim of claims) claim.release()
+    })
     const ms = Math.round(performance.now() - begin)
     const failed = "error" in reply
     const cdpMethod = command.method === "debugger.sendCommand" ? command.params?.method : undefined

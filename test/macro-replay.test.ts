@@ -1,8 +1,8 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test"
 import { installChrome } from "./chrome-stub"
 import { macroSchemaVersion } from "../src/agent-relay/protocol"
-import { MacroStore } from "../src/background/macro-store"
-import { MacroActivity } from "../src/background/macro-activity"
+import { MacroStore } from "../src/background/macro/store"
+import { MacroActivity } from "../src/background/macro/activity"
 
 // Task 4 (SPEC-2026-12-02): the replay engine's state machine. The content runner is a stub reply on
 // chrome.tabs.sendMessage, storage is the shared chrome-stub (with a hook that can refuse chosen writes), and
@@ -12,7 +12,7 @@ import { MacroActivity } from "../src/background/macro-activity"
 const stub = installChrome()
 
 // Imported after the stub is in place (the module registers recovery on load).
-const { MacroReplay } = await import("../src/background/macro-replay")
+const { MacroReplay } = await import("../src/background/macro/replay")
 
 let next = 0
 const click = (value: string) => ({ kind: "click", selectorCandidates: [{ type: "css", value }], frame: "main" })
@@ -203,6 +203,10 @@ describe("running a macro", () => {
     expect(MacroReplay.start(`macro-${next}`)).rejects.toThrow("không có bước nào")
     await MacroStore.save(macro([{ kind: "unsupported", reason: "eval may have side effects", frame: "main" }], { incomplete: { reasons: ["eval"] } }))
     expect(MacroReplay.start(`macro-${next}`)).rejects.toThrow("eval may have side effects")
+    const prefixOnly = await MacroStore.save(macro([click("#a")], { incomplete: { reasons: ["an event was lost"] } }))
+    const tabsBefore = stub.state.tabs.size
+    await expect(MacroReplay.start(prefixOnly.id)).rejects.toThrow("chưa hoàn chỉnh")
+    expect(stub.state.tabs.size).toBe(tabsBefore)
     expect(dispatched.length).toBe(0)
     expect(await MacroReplay.progress()).toEqual({ idle: true })
   })

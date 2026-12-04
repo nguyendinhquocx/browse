@@ -2,7 +2,7 @@ import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid
 import { render } from "solid-js/web"
 import { Button } from "@opencode/ui/button"
 import { macroFromJson, type MacroRecord, type MacroSelector, type MacroStep } from "../agent-relay/protocol"
-import type { DirectState } from "../background/macro-recording"
+import type { DirectState } from "../background/macro/recording"
 import { applyColorScheme, Brand } from "./ui"
 import "./pages.css"
 import "./macros.css"

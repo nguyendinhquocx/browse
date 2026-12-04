@@ -1,4 +1,4 @@
-export * as MacroActivity from "./macro-activity"
+export * as MacroActivity from "./activity"
 
 // [browse-direct-recording] Shared macro activity coordinator (SPEC-2026-12-04). One global macro lease — either
 // `direct-recording` or `macro-replay` — plus a per-tab owner lock, both judged synchronously: every caller that
@@ -13,8 +13,12 @@ export * as MacroActivity from "./macro-activity"
 export type MacroActivityMode = "direct-recording" | "macro-replay"
 
 let globalHolder: MacroActivityMode | undefined
-let recovery = true
-const tabLocks = new Map<number, MacroActivityMode>()
+// Pure unit consumers (for example the relay harness) do not represent a worker boot. index.ts opens the
+// fail-closed gate synchronously before constructing the relay in the real extension worker.
+let recovery = false
+type TabOwner = "direct-recording" | "agent-command"
+type TabLock = { owner: TabOwner; count: number }
+const tabLocks = new Map<number, TabLock>()
 
 /** The direct-recording target while a session is live (start accepted until stop/discard/interrupted), so the
  * toolbar badge, the lend guard and the agent-command guard all answer from one place. */
@@ -72,23 +76,48 @@ export function globalBlockedReason(): string | undefined {
 
 /** Takes the per-tab owner lock synchronously; one owner per tab. */
 export function reserveTab(tabId: number, mode: MacroActivityMode): void {
-  if (tabLocks.has(tabId)) throw new Error(`Tab này đã được dùng cho ${tabLocks.get(tabId) === "direct-recording" ? "ghi macro" : "replay macro"}`)
-  tabLocks.set(tabId, mode)
+  if (tabLocks.has(tabId)) throw new Error(`Tab này đang được ${tabLocks.get(tabId)!.owner === "direct-recording" ? "ghi macro" : "dùng bởi lệnh agent"}`)
+  tabLocks.set(tabId, { owner: mode === "direct-recording" ? "direct-recording" : "agent-command", count: 1 })
 }
 
 export function releaseTab(tabId: number, mode: MacroActivityMode): void {
-  if (tabLocks.get(tabId) === mode) tabLocks.delete(tabId)
+  const lock = tabLocks.get(tabId)
+  if (lock?.owner === (mode === "direct-recording" ? "direct-recording" : "agent-command")) tabLocks.delete(tabId)
 }
 
-export function tabHolderOf(tabId: number): MacroActivityMode | undefined {
-  return tabLocks.get(tabId)
+export function tabHolderOf(tabId: number): TabOwner | undefined {
+  return tabLocks.get(tabId)?.owner
 }
 
-/** Why agents (a debugger attach, any command) may not touch this tab right now, or undefined. Recovery-pending
- * does NOT block agent commands here — nothing owns a tab before hydration, and the direct/replay starts and the
- * toolbar lend are the paths the recovery gate closes instead. */
+/** Reserves a tab for an agent command/lend synchronously before its first await. Concurrent agent commands share
+ * the owner count; direct recording is exclusive against all of them. Returns a release callback or a reason. */
+export function reserveAgentTab(tabId: number): { release: () => void } | { reason: string } {
+  if (recovery) return { reason: recoveryPendingReason() }
+  if (globalHolder === "direct-recording" && !directTarget)
+    return { reason: "Browse đang chốt tab đích cho một bản ghi mới; thử lại sau một lát" }
+  const current = tabLocks.get(tabId)
+  if (current?.owner === "direct-recording") return { reason: "tab này đang được ghi macro trực tiếp" }
+  if (current) current.count++
+  else tabLocks.set(tabId, { owner: "agent-command", count: 1 })
+  let released = false
+  return {
+    release() {
+      if (released) return
+      released = true
+      const lock = tabLocks.get(tabId)
+      if (lock?.owner !== "agent-command") return
+      if (lock.count <= 1) tabLocks.delete(tabId)
+      else lock.count--
+    },
+  }
+}
+
+/** Why agents (a debugger attach, any command) may not touch this tab right now, or undefined. */
 export function tabBlockedReason(tabId: number): string | undefined {
-  if (tabLocks.get(tabId) === "direct-recording") return "tab này đang được ghi macro trực tiếp"
+  if (recovery) return recoveryPendingReason()
+  if (globalHolder === "direct-recording" && !directTarget)
+    return "Browse đang chốt tab đích cho một bản ghi mới; thử lại sau một lát"
+  if (tabLocks.get(tabId)?.owner === "direct-recording") return "tab này đang được ghi macro trực tiếp"
   return undefined
 }
 

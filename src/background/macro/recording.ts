@@ -1,7 +1,7 @@
-export * as MacroRecording from "./macro-recording"
-import { isJsonObject, macroStepFromJson, type MacroStep } from "../agent-relay/protocol"
-import { MacroStore } from "./macro-store"
-import { MacroActivity } from "./macro-activity"
+export * as MacroRecording from "./recording"
+import { isJsonObject, macroStepFromJson, type MacroStep } from "../../agent-relay/protocol"
+import { MacroStore } from "./store"
+import { MacroActivity } from "./activity"
 
 // [browse-direct-recording] The background half of direct user recording (SPEC-2026-12-04, T1). The Side Panel's
 // Ghi button lands here: this module picks the target tab, injects the content recorder (dynamic injection only —
@@ -21,6 +21,8 @@ const SESSION_KEY = "macroRecordingSession"
 /** Draft caps (spec OQ2): capture stops at 500 steps or a 1 MiB serialized draft, keeping the durable prefix. */
 export const MAX_STEPS = 500
 export const MAX_DRAFT_BYTES = 1_048_576
+/** Reserve enough serialized space for the required final unsupported sentinel + incomplete reason at the cap. */
+const CAP_SENTINEL_RESERVE_BYTES = 512
 /** Bounded waits: the main frame must answer Ready before Đang ghi, and a re-arm after navigation must too. */
 const READY_TIMEOUT_MS = 12_000
 const RECONNECT_TIMEOUT_MS = 15_000
@@ -41,6 +43,9 @@ export type RecordingDraft = {
   readonly targetHost: string
   steps: MacroStep[]
   eventIds: string[]
+  /** Accepted-event sequence per content document/frame; a new document/frame has its own sequence stream. */
+  lastSequences: Record<string, number>
+  /** Total durable event count (including ordinary and synthetic steps), useful for status/debugging. */
   seq: number
   incomplete?: { reasons: string[] }
 }
@@ -52,10 +57,13 @@ type LiveSession = {
   id: string
   tabId: number
   revoked: boolean
+  /** Document identities armed in this session, keyed by Chrome frame id. */
+  frameDocuments: Map<number, string | undefined>
   /** Set when a recorded side-effect step was durably ACKed and may be the cause of the next navigation. */
   pendingTrigger: boolean
   readyTimer?: ReturnType<typeof setTimeout>
   landing: boolean
+  transitionType?: string
 }
 
 /** What the Side Panel renders; `phase` covers the live session, `draft` the saved-but-unsaved recording. */
@@ -105,7 +113,8 @@ function isDraft(value: unknown): value is RecordingDraft {
     typeof draft.startUrl === "string" &&
     (draft.state === "recording" || draft.state === "stopped" || draft.state === "interrupted") &&
     Array.isArray(draft.steps) &&
-    Array.isArray(draft.eventIds)
+    Array.isArray(draft.eventIds) &&
+    typeof draft.lastSequences === "object" && draft.lastSequences !== null && !Array.isArray(draft.lastSequences)
 }
 
 async function writeDraft(draft: RecordingDraft): Promise<void> {
@@ -220,10 +229,16 @@ export async function start(input: { windowId?: number }): Promise<DirectState> 
         throw new Error("Tab này đang cho agent dùng. Chờ agent trả tab, hoặc chọn tab khác để ghi.")
 
       const marker: SessionMarker = { sessionId: newId(), tabId: tab.id, startedAt: Date.now() }
-      // Marker before draft: an orphan marker (worker died before the draft write) is cleaned at recovery, while
-      // a draft without a marker is a finished recording that only awaits Save/Discard.
-      await writeMarker(marker)
-      const draft: RecordingDraft = {
+      // Take the per-tab owner lock immediately after the async active-tab lookup, before the first storage/injection
+      // await. A racing lend/agent command either already owns the tab (and Start refuses without writing anything)
+      // or sees our lock and refuses. The global reservation held above covers the brief target-lookup interval.
+      MacroActivity.reserveTab(tab.id, "direct-recording")
+      MacroActivity.setDirectTarget(tab.id, marker.sessionId)
+      try {
+        // Marker before draft: an orphan marker (worker died before the draft write) is cleaned at recovery, while
+        // a draft without a marker is a finished recording that only awaits Save/Discard.
+        await writeMarker(marker)
+        const draft: RecordingDraft = {
         version: 1,
         macroId: `direct-${marker.startedAt}-${marker.sessionId.slice(0, 8)}`,
         createdAt: marker.startedAt,
@@ -235,24 +250,21 @@ export async function start(input: { windowId?: number }): Promise<DirectState> 
         targetHost: hostOf(url),
         steps: [],
         eventIds: [],
+        lastSequences: {},
         seq: 0,
       }
-      await writeDraft(draft)
-      MacroActivity.reserveTab(tab.id, "direct-recording")
-      MacroActivity.setDirectTarget(tab.id, marker.sessionId)
-      session = { id: marker.sessionId, tabId: tab.id, revoked: false, pendingTrigger: false, landing: false }
-      phase = "starting"
-      noteBadgeChange()
-      armReadyTimeout(READY_TIMEOUT_MS, "Trang chưa sẵn sàng để ghi (recorder không phản hồi)")
-
-      try {
+        await writeDraft(draft)
+        session = { id: marker.sessionId, tabId: tab.id, revoked: false, frameDocuments: new Map([[0, undefined]]), pendingTrigger: false, landing: false }
+        phase = "starting"
+        noteBadgeChange()
+        armReadyTimeout(READY_TIMEOUT_MS, "Trang chưa sẵn sàng để ghi (recorder không phản hồi)")
         await injectRecorder(tab.id, marker.sessionId, "main", 0)
         await injectSubFrames(tab.id, marker.sessionId, draft)
+        return await status()
       } catch (error) {
-        await rollbackStart(marker.sessionId)
+        await rollbackStart(marker.sessionId, tab.id)
         throw new Error(`Không cài được recorder lên tab này: ${text(error)}`)
       }
-      return await status()
     })
   } catch (error) {
     MacroActivity.releaseGlobal("direct-recording")
@@ -283,8 +295,14 @@ async function restrictStorageToTrustedContexts(): Promise<void> {
 
 async function injectRecorder(tabId: number, sessionId: string, mode: "main" | "sub", frameId: number): Promise<void> {
   await restrictStorageToTrustedContexts()
+  const frame = (await chrome.webNavigation.getAllFrames({ tabId }).catch(() => []))?.find((entry) => entry.frameId === frameId)
+  const documentId = typeof frame?.documentId === "string" ? frame.documentId : undefined
+  const draft = await readDraft()
+  const streamId = documentId ? `document:${documentId}` : `frame:${frameId}`
+  const sequenceBase = draft?.lastSequences[streamId] ?? 0
   await chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: [RECORDER_FILE], injectImmediately: true })
-  const answer: unknown = await chrome.tabs.sendMessage(tabId, { action: "macro.record.init", sessionId, mode }, { frameId })
+  const answer: unknown = await chrome.tabs.sendMessage(tabId, { action: "macro.record.init", sessionId, mode, documentId, sequenceBase }, { frameId })
+  if (session?.id === sessionId) session.frameDocuments.set(frameId, documentId)
   if (!answer || typeof answer !== "object" || (answer as { ok?: unknown }).ok !== true)
     throw new Error(text((answer as { error?: unknown } | undefined)?.error ?? "recorder không xác nhận"))
 }
@@ -295,26 +313,35 @@ async function injectSubFrames(tabId: number, sessionId: string, draft: Recordin
   for (const frame of frames ?? []) {
     if (frame.frameId === 0) continue
     if (!/^https?:/i.test(frame.url ?? "")) {
-      if (!draft.incomplete?.reasons.includes("Một khung phụ của trang không ghi được"))
-        ensureIncomplete(draft, "Một khung phụ của trang không ghi được")
-      await writeDraft(draft)
+      await appendGeneratedStep(
+        draft,
+        { kind: "unsupported", reason: "Một khung phụ của trang không ghi được", frame: "main" },
+        `frame-unavailable-${frame.frameId}-${draft.eventIds.length}`,
+      )
       continue
     }
     try {
       await injectRecorder(tabId, sessionId, "sub", frame.frameId)
     } catch {
-      ensureIncomplete(draft, "Một khung phụ của trang không ghi được")
-      await writeDraft(draft)
+      await appendGeneratedStep(
+        draft,
+        { kind: "unsupported", reason: "Một khung phụ của trang không ghi được", frame: "main" },
+        `frame-unavailable-${frame.frameId}-${draft.eventIds.length}`,
+      )
     }
   }
 }
 
-async function rollbackStart(sessionId: string): Promise<void> {
+async function rollbackStart(sessionId: string, tabId?: number): Promise<void> {
   if (session?.id === sessionId) {
-    clearTimeout(session.readyTimer)
-    session.revoked = true
-    MacroActivity.releaseTab(session.tabId, "direct-recording")
+    const failedSession = session
+    clearTimeout(failedSession.readyTimer)
+    failedSession.revoked = true
+    await stopContentFrames(failedSession)
+    MacroActivity.releaseTab(failedSession.tabId, "direct-recording")
     session = undefined
+  } else if (tabId !== undefined) {
+    MacroActivity.releaseTab(tabId, "direct-recording")
   }
   phase = "idle"
   MacroActivity.clearDirectTarget(sessionId)
@@ -350,31 +377,39 @@ export function onRecorderMessage(message: unknown, sender: chrome.runtime.Messa
     return true
   }
   const type = message.type
+  const frameId = typeof sender.frameId === "number" ? sender.frameId : -1
   if (type === "ready") {
     void enqueue(async () => {
-      if (!session || session.revoked || session.id !== message.sessionId || senderTabId !== session.tabId) return
+      if (!session || session.revoked || session.id !== message.sessionId || senderTabId !== session.tabId || frameId !== 0)
+        throw new Error("Ready từ phiên/tab/frame không khớp")
+      const expectedDocumentId = session.frameDocuments.get(0)
+      if (expectedDocumentId && (sender.documentId !== expectedDocumentId || message.documentId !== expectedDocumentId))
+        throw new Error("Ready từ document cũ")
       const href = typeof message.href === "string" ? message.href : ""
       clearTimeout(session.readyTimer)
       if (!/^https?:/i.test(href)) {
         await interrupt(`Ghi bị gián đoạn: trang đích không phải trang web thường (${href.split(":")[0]}://)`)
-        return
+        throw new Error("Trang đích không phải http/https")
       }
       if (session.landing) {
         const draft = await readDraft()
         if (draft && draft.state === "recording") {
-          if (session.pendingTrigger) {
-            // The landing of an ACKed side-effect step: keep trigger-before-navigation with an assert.
-            appendStep(draft, { kind: "navigation", mode: "assert", url: href, frame: "main" }, `nav-${draft.eventIds.length}`)
-          } else {
-            appendSentinel(draft, "Một thao tác gây điều hướng bị mất khi ghi")
-          }
+          const transitionType = session.transitionType
+          const userActionNavigation = session.pendingTrigger && ["link", "form_submit", "generated", "client_redirect"].includes(transitionType ?? "")
+          const navigationStep: MacroStep = userActionNavigation
+            ? { kind: "navigation", mode: "assert", url: href, frame: "main" }
+            : { kind: "unsupported", reason: "Một thao tác gây điều hướng bị mất khi ghi", frame: "main" }
+          const appended = await appendGeneratedStep(draft, navigationStep, `nav-${draft.eventIds.length}`)
+          if (!appended) return // cap handling interrupted and revoked this session
           session.pendingTrigger = false
           session.landing = false
-          await writeDraft(draft)
         }
       }
       phase = "recording"
-    }).catch(() => undefined)
+    }).then(
+      () => sendResponse({ ok: true }),
+      (error: unknown) => sendResponse({ ok: false, error: text(error) }),
+    )
     return true
   }
   if (type !== "event") {
@@ -384,22 +419,29 @@ export function onRecorderMessage(message: unknown, sender: chrome.runtime.Messa
   const sessionId = message.sessionId
   const eventId = message.eventId
   const seq = message.seq
-  if (typeof sessionId !== "string" || typeof eventId !== "string" || typeof seq !== "number") {
-    sendResponse({ ok: false, error: "Thiếu định danh sự kiện" })
+  if (typeof sessionId !== "string" || typeof eventId !== "string" || eventId.length > 128 ||
+    typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) {
+    sendResponse({ ok: false, error: "Thiếu hoặc sai định danh sự kiện" })
     return true
   }
   void enqueue(async () => {
     // Revocation happens before every drain; stale events after Stop are dropped, not appended.
     if (!session || session.revoked || session.id !== sessionId) return sendResponse({ ok: false, error: "Phiên ghi đã kết thúc" })
     if (senderTabId !== session.tabId) return sendResponse({ ok: false, error: "Sự kiện từ tab khác" })
+    if (!session.frameDocuments.has(frameId)) return sendResponse({ ok: false, error: "Sự kiện từ frame chưa được recorder arm" })
+    const expectedDocumentId = session.frameDocuments.get(frameId)
+    if (expectedDocumentId && (sender.documentId !== expectedDocumentId || message.documentId !== expectedDocumentId))
+      return sendResponse({ ok: false, error: "Sự kiện từ document cũ" })
     let draft = await readDraft()
     if (!draft || draft.state !== "recording") return sendResponse({ ok: false, error: "Không có phiên ghi đang chạy" })
     if (draft.eventIds.includes(eventId)) return sendResponse({ ok: true }) // outbox retry: already durable
-    if (seq <= draft.seq) return sendResponse({ ok: false, error: "Sự kiện trễ" })
-    // A sequence gap means events were lost before the worker received them: the boundary becomes a sentinel
-    // rather than a silent hole.
+    const streamId = typeof message.documentId === "string" ? `document:${message.documentId}` : `frame:${frameId}`
+    const lastSequence = draft.lastSequences[streamId] ?? 0
+    if (seq <= lastSequence) return sendResponse({ ok: false, error: "Sự kiện trễ" })
+    // Sequences are scoped to the content document/frame. A gap means this stream lost events before the worker
+    // received them; the boundary becomes a sentinel rather than a silent hole.
     let addedLossSentinel = false
-    if (seq > draft.seq + 1) {
+    if (seq > lastSequence + 1) {
       appendSentinel(draft, "Một thao tác bị mất khi gửi tới nền")
       addedLossSentinel = true
     }
@@ -411,12 +453,20 @@ export function onRecorderMessage(message: unknown, sender: chrome.runtime.Messa
       if (addedLossSentinel) await writeDraft(draft)
       return sendResponse({ ok: false, error: text(error) })
     }
-    if (draft.steps.length + 1 > MAX_STEPS || draftBytes({ ...draft, steps: [...draft.steps, step] }) > MAX_DRAFT_BYTES) {
-      // Cap reached: stop capture keeping the durable prefix, with a sentinel for everything after it.
+    const projected: RecordingDraft = {
+      ...draft,
+      steps: [...draft.steps, step],
+      eventIds: [...draft.eventIds, eventId],
+      lastSequences: { ...draft.lastSequences, [streamId]: seq },
+      seq: draft.seq + 1,
+    }
+    if (projected.steps.length > MAX_STEPS || draftBytes(projected) + CAP_SENTINEL_RESERVE_BYTES > MAX_DRAFT_BYTES) {
+      // Cap reached: stop capture keeping the durable prefix, with reserved bytes for the required loss sentinel.
       await stopInternal(draft, "Đã đạt giới hạn độ dài bản ghi nên phần sau không được ghi")
       return sendResponse({ ok: false, error: "Bản ghi đã đạt giới hạn" })
     }
     appendStep(draft, step, eventId)
+    draft.lastSequences[streamId] = seq
     // An unsupported step the recorder itself reported is an incomplete boundary by definition.
     if (step.kind === "unsupported") ensureIncomplete(draft, step.reason)
     await writeDraft(draft)
@@ -433,6 +483,24 @@ function appendStep(draft: RecordingDraft, step: MacroStep, eventId: string): vo
   draft.seq += 1
 }
 
+/** Appends a worker-generated navigation/unsupported step through the same step/byte caps as content events. */
+async function appendGeneratedStep(draft: RecordingDraft, step: MacroStep, eventId: string): Promise<boolean> {
+  const projected: RecordingDraft = {
+    ...draft,
+    steps: [...draft.steps, step],
+    eventIds: [...draft.eventIds, eventId],
+    seq: draft.seq + 1,
+  }
+  if (projected.steps.length > MAX_STEPS || draftBytes(projected) + CAP_SENTINEL_RESERVE_BYTES > MAX_DRAFT_BYTES) {
+    await stopInternal(draft, "Đã đạt giới hạn độ dài bản ghi nên phần sau không được ghi")
+    return false
+  }
+  appendStep(draft, step, eventId)
+  if (step.kind === "unsupported") ensureIncomplete(draft, step.reason)
+  await writeDraft(draft)
+  return true
+}
+
 // --- navigation / new-tab boundaries ---
 
 export function watchTargets(): void {
@@ -442,6 +510,7 @@ export function watchTargets(): void {
     if (!session || session.revoked || details.tabId !== session.tabId) return
     if (details.frameId !== 0) {
       // A new frame inside the session: arm observe-only capture; a failure is coverage incomplete.
+      if (typeof details.documentId === "string") session.frameDocuments.set(details.frameId, details.documentId)
       void enqueue(async () => {
         if (!session || session.revoked || details.tabId !== session.tabId) return
         if (!/^https?:/i.test(details.url ?? "")) return
@@ -450,8 +519,11 @@ export function watchTargets(): void {
         try {
           await injectRecorder(details.tabId, session.id, "sub", details.frameId)
         } catch {
-          ensureIncomplete(current, "Một khung phụ của trang không ghi được")
-          await writeDraft(current)
+          await appendGeneratedStep(
+            current,
+            { kind: "unsupported", reason: "Một khung phụ của trang không ghi được", frame: "main" },
+            `frame-unavailable-${details.frameId}-${current.eventIds.length}`,
+          )
         }
       }).catch(() => undefined)
       return
@@ -459,6 +531,8 @@ export function watchTargets(): void {
     void enqueue(async () => {
       if (!session || session.revoked || details.tabId !== session.tabId) return
       session.landing = true
+      session.transitionType = details.transitionType
+      if (typeof details.documentId === "string") session.frameDocuments.set(0, details.documentId)
       phase = "reconnecting"
       armReadyTimeout(RECONNECT_TIMEOUT_MS, "Trang không tải lại được recorder sau điều hướng")
       // Re-arm the new main document right away (the old recorder died with its document).
@@ -474,6 +548,24 @@ export function watchTargets(): void {
       }
     }).catch(() => undefined)
   })
+  // SPA router transitions and hash navigations stay in the same document. They are still top-level URL
+  // boundaries, but don't need a recorder re-injection/reconnect.
+  const noteSameDocumentNavigation = (details: { tabId: number; frameId: number; url: string; transitionType?: string }) => {
+    if (!session || session.revoked || details.tabId !== session.tabId || details.frameId !== 0) return
+    void enqueue(async () => {
+      if (!session || session.revoked || details.tabId !== session.tabId) return
+      const draft = await readDraft()
+      if (!draft || draft.state !== "recording") return
+      const userActionNavigation = session.pendingTrigger && ["link", "form_submit", "generated", "client_redirect"].includes(details.transitionType ?? "")
+      const navigationStep: MacroStep = userActionNavigation
+        ? { kind: "navigation", mode: "assert", url: details.url, frame: "main" }
+        : { kind: "unsupported", reason: "Một thao tác gây điều hướng bị mất khi ghi", frame: "main" }
+      if (!await appendGeneratedStep(draft, navigationStep, `nav-${draft.eventIds.length}`)) return
+      session.pendingTrigger = false
+    }).catch(() => undefined)
+  }
+  chrome.webNavigation.onHistoryStateUpdated.addListener(noteSameDocumentNavigation)
+  chrome.webNavigation.onReferenceFragmentUpdated.addListener(noteSameDocumentNavigation)
   // A click that opened a new tab cannot be replayed inside this macro: sentinel at the boundary, capture keeps
   // running on the original target.
   chrome.tabs.onCreated.addListener((tab) => {
@@ -482,8 +574,11 @@ export function watchTargets(): void {
       if (!session || session.revoked) return
       const draft = await readDraft()
       if (!draft || draft.state !== "recording") return
-      appendSentinel(draft, "Thao tác mở tab/cửa sổ mới không chạy lại được")
-      await writeDraft(draft)
+      await appendGeneratedStep(
+        draft,
+        { kind: "unsupported", reason: "Thao tác mở tab/cửa sổ mới không chạy lại được", frame: "main" },
+        `new-tab-${draft.eventIds.length}`,
+      )
     }).catch(() => undefined)
   })
   // Target closed mid-recording: Interrupted with the durable partial, never a retarget.
@@ -508,6 +603,38 @@ export async function stop(): Promise<DirectState> {
   })
 }
 
+/** Stop every armed frame in parallel and aggregate drain results; tabs.sendMessage without frameId returns only
+ * one frame's response, which can otherwise hide a different frame's unacknowledged event. Every response is bounded. */
+async function stopContentFrames(live: LiveSession): Promise<{ flushed: number; pending: number } | undefined> {
+  const frames = [...live.frameDocuments.keys()]
+  if (!frames.length) return undefined
+  const results = await Promise.all(frames.map(async (frameId) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), 2_500)
+    })
+    const response = await Promise.race([
+      chrome.tabs
+        .sendMessage(live.tabId, { action: "macro.record.stop", sessionId: live.id }, { frameId })
+        .catch(() => undefined),
+      timeout,
+    ])
+    if (timer) clearTimeout(timer)
+    return response
+  }))
+  let flushed = 0
+  let pending = 0
+  for (const response of results) {
+    if (!isJsonObject(response) || typeof response.pending !== "number" || !Number.isFinite(response.pending)) {
+      pending += 1 // a frame didn't confirm: we cannot claim the recording complete
+      continue
+    }
+    flushed += typeof response.flushed === "number" && Number.isFinite(response.flushed) ? response.flushed : 0
+    pending += Math.max(0, response.pending)
+  }
+  return { flushed, pending }
+}
+
 async function stopInternal(draft: RecordingDraft, lossReason: string | undefined): Promise<DirectState> {
   const live = session
   // Revoke BEFORE the drain: anything that arrives from here on is stale and must not append.
@@ -515,13 +642,7 @@ async function stopInternal(draft: RecordingDraft, lossReason: string | undefine
     live.revoked = true
     clearTimeout(live.readyTimer)
   }
-  let drained: { flushed: number; pending: number } | undefined
-  if (live) {
-    drained = await chrome.tabs
-      .sendMessage(live.tabId, { action: "macro.record.stop", sessionId: live.id })
-      .then((answer) => (isJsonObject(answer) ? { flushed: Number(answer.flushed ?? 0), pending: Number(answer.pending ?? 0) } : undefined))
-      .catch(() => undefined)
-  }
+  const drained = live ? await stopContentFrames(live) : undefined
   const kept: RecordingDraft = { ...draft, state: "stopped", steps: [...draft.steps], eventIds: [...draft.eventIds] }
   const lost = lossReason ?? (drained && drained.pending > 0 ? "Có thao tác chưa được xác nhận khi dừng ghi" : undefined)
   if (lost) appendSentinel(kept, lost)
@@ -558,7 +679,7 @@ async function interrupt(reason: string): Promise<DirectState> {
   if (live) {
     live.revoked = true
     clearTimeout(live.readyTimer)
-    await chrome.tabs.sendMessage(live.tabId, { action: "macro.record.stop", sessionId: live.id }).catch(() => undefined)
+    await stopContentFrames(live)
   }
   const kept: RecordingDraft = { ...draft, state: "interrupted", steps: [...draft.steps], eventIds: [...draft.eventIds] }
   appendSentinel(kept, reason)
@@ -582,7 +703,7 @@ export async function discard(): Promise<DirectState> {
       // Revoke before cleanup; the page's listeners go with the teardown message (best effort).
       live.revoked = true
       clearTimeout(live.readyTimer)
-      await chrome.tabs.sendMessage(live.tabId, { action: "macro.record.stop", sessionId: live.id }).catch(() => undefined)
+      await stopContentFrames(live)
     }
     session = undefined
     phase = "idle"
@@ -658,22 +779,71 @@ export async function restart(input: { windowId?: number }): Promise<DirectState
 // --- recovery (worker startup) ---
 
 /**
- * Runs once when the worker loads: hydrate the draft/session marker and judge a worker restart. A live-looking
- * draft (state `recording`) becomes Interrupted — the capture may have lost events while the worker was gone,
- * and the spec forbids silently re-arming. Finished drafts (stopped/interrupted) just wait for Save/Discard.
- * The caller closes the recovery gate (`MacroActivity.finishRecovery`) after this resolves.
+ * Runs once when the worker loads: hydrate the draft/session marker and relay ownership before opening the
+ * recovery gate. A worker restart keeps chrome.storage.session and the content document alive, so a matching marker
+ * plus a live content-recorder status handshake restores the session (no second injection, no duplicate capture).
+ * A lost/mismatched marker — browser/extension restart — or a missing content listener becomes Interrupted; it is
+ * never silently re-armed. Finished drafts just wait for Save/Discard.
  */
 export async function recover(): Promise<{ markerLive: boolean }> {
   const [marker, draft] = await Promise.all([readMarker(), readDraft()])
   if (marker && (!draft || draft.state !== "recording")) await removeMarker().catch(() => undefined)
   if (!draft || draft.state !== "recording") return { markerLive: false }
-  // A recording whose marker is gone is a browser restart; with the marker alive it is a worker restart. Either
-  // way the capture is not trusted to continue: Interrupted partial, never auto-arm.
+
+  const markerMatchesDraft = marker && marker.tabId === draft.tabId && marker.startedAt === draft.createdAt
+  if (markerMatchesDraft && MacroActivity.globalHolderOf() === "macro-replay") {
+    // Conflicting durable markers: replay recovered first and owns the global automation lease. Revoke this direct
+    // recorder (all frames) and preserve it as an Interrupted partial rather than racing two automations.
+    const frames = await chrome.webNavigation.getAllFrames({ tabId: marker.tabId }).catch(() => [])
+    await Promise.all((frames?.length ? frames : [{ frameId: 0 }]).map((frame) =>
+      chrome.tabs.sendMessage(marker.tabId, { action: "macro.record.stop", sessionId: marker.sessionId }, { frameId: frame.frameId }).catch(() => undefined),
+    ))
+    const kept: RecordingDraft = { ...draft, state: "interrupted", steps: [...draft.steps], eventIds: [...draft.eventIds] }
+    appendSentinel(kept, "Ghi bị gián đoạn vì đang phục hồi một macro replay khác")
+    await writeDraft(kept)
+    await removeMarker().catch(() => undefined)
+    return { markerLive: true }
+  }
+
+  if (markerMatchesDraft && session?.id !== marker.sessionId) {
+    // Restore the target/global locks immediately after hydration, before the first browser API await. During the
+    // rest of the status handshake neither a toolbar lend nor a command can slip into this tab.
+    MacroActivity.reserveGlobal("direct-recording", { duringRecovery: true })
+    MacroActivity.reserveTab(marker.tabId, "direct-recording")
+    MacroActivity.setDirectTarget(marker.tabId, marker.sessionId)
+    session = {
+      id: marker.sessionId,
+      tabId: marker.tabId,
+      revoked: false,
+      frameDocuments: new Map([[0, undefined]]),
+      pendingTrigger: false,
+      landing: false,
+    }
+    phase = "starting"
+    noteBadgeChange()
+    const tab = await chrome.tabs.get(marker.tabId).catch(() => undefined)
+    if (tab?.id !== undefined && /^https?:/i.test(tab.url ?? "")) {
+      const answer: unknown = await chrome.tabs
+        .sendMessage(marker.tabId, { action: "macro.record.status", sessionId: marker.sessionId })
+        .catch(() => undefined)
+      if (isJsonObject(answer) && answer.ok === true && answer.sessionId === marker.sessionId) {
+        const documentId = typeof answer.documentId === "string" ? answer.documentId : undefined
+        session.frameDocuments.set(0, documentId)
+        phase = "recording"
+        return { markerLive: true }
+      }
+    }
+    await interrupt("Ghi bị gián đoạn khi nền khởi động lại; recorder trên tab không còn phản hồi")
+    return { markerLive: false }
+  }
+
+  // A marker that disappeared, mismatched the draft, lost its content listener, or no longer names a web tab is
+  // an uncertain capture. Preserve the durable prefix and add a sentinel before opening Start again.
   const kept: RecordingDraft = { ...draft, state: "interrupted", steps: [...draft.steps], eventIds: [...draft.eventIds] }
   appendSentinel(kept, "Ghi bị gián đoạn khi nền khởi động lại; phần sau đó có thể bị mất")
   await writeDraft(kept)
   await removeMarker().catch(() => undefined)
-  return { markerLive: true }
+  return { markerLive: !!marker }
 }
 
 function newId(): string {

@@ -46,9 +46,9 @@ type State = {
   pendingFill?: { el: Element; step: MacroStep }
   /** The trusted click just recorded, so a following checkbox/radio `change` (same toggle) is not doubled. */
   lastClick?: { el: Element; at: number }
-  lastClickStep?: { at: number; selector: string }
   /** Sub frames report their first interaction once, then stay silent. */
   subReported: boolean
+  documentId?: string
 }
 
 let state: State | undefined
@@ -60,7 +60,9 @@ function installRecorder() {
     if (action === "macro.record.init") {
       const sessionId = (message as { sessionId?: unknown }).sessionId
       const mode = (message as { mode?: unknown }).mode
-      if (typeof sessionId !== "string" || (mode !== "main" && mode !== "sub")) {
+      const documentId = (message as { documentId?: unknown }).documentId
+      const sequenceBase = (message as { sequenceBase?: unknown }).sequenceBase
+      if (typeof sessionId !== "string" || (mode !== "main" && mode !== "sub") || (documentId !== undefined && typeof documentId !== "string") || (sequenceBase !== undefined && (typeof sequenceBase !== "number" || !Number.isSafeInteger(sequenceBase) || sequenceBase < 0))) {
         sendResponse({ ok: false, error: "init sai hình dạng" })
         return
       }
@@ -70,12 +72,19 @@ function installRecorder() {
         else sendResponse({ ok: false, error: "Đã có phiên ghi khác trên trang này" })
         return
       }
-      state = { sessionId, mode, armed: true, stopped: false, seq: 0, outbox: [], sending: false, subReported: false }
+      state = { sessionId, mode, documentId: typeof documentId === "string" ? documentId : undefined, armed: true, stopped: false, seq: typeof sequenceBase === "number" ? sequenceBase : 0, outbox: [], sending: false, subReported: false }
       arm(state)
       sendResponse({ ok: true })
       // The Ready handshake: the main frame answers with its document, so the worker may show Đang ghi only now.
       if (mode === "main")
-        void chrome.runtime.sendMessage({ action: "macro.record", sessionId, type: "ready", href: location.href, title: document.title }).catch(() => undefined)
+        void chrome.runtime.sendMessage({ action: "macro.record", sessionId, type: "ready", documentId: state.documentId, href: location.href, title: document.title }).catch(() => undefined)
+      return
+    }
+    if (action === "macro.record.status") {
+      const sessionId = (message as { sessionId?: unknown }).sessionId
+      if (state && state.armed && !state.stopped && state.sessionId === sessionId)
+        sendResponse({ ok: true, sessionId: state.sessionId, documentId: state.documentId })
+      else sendResponse({ ok: false })
       return
     }
     if (action === "macro.record.stop") {
@@ -98,7 +107,7 @@ function installRecorder() {
 function arm(active: State) {
   const options = { capture: true, passive: true } as AddEventListenerOptions
   document.addEventListener("click", (event) => onClick(active, event as MouseEvent), options)
-  document.addEventListener("pointerdown", (event) => notePointerDown(active, event as PointerEvent), options)
+  document.addEventListener("input", (event) => onInput(active, event as Event), options)
   document.addEventListener("change", (event) => onChange(active, event as Event), options)
   document.addEventListener("blur", (event) => {
     const target = event.target
@@ -125,21 +134,20 @@ function onClick(active: State, event: MouseEvent) {
     enqueue(active, { kind: "unsupported", reason: "Chọn file không chạy lại được", frame: "main" })
     return
   }
-  // Pointerdown/click dedupe: the click is the one step; a second trusted click on the same target right after
-  // reads as the same double-click gesture, and the toggle it caused is handled like a single click below.
+  // Only the trusted `click` is recorded; pointerdown is deliberately not a second step. We never dedupe two
+  // separate click events on the same target — intentional double-clicks are two user actions.
   const now = Date.now()
-  const selector = selectorSignature(target)
-  if (active.lastClickStep && now - active.lastClickStep.at < GESTURE_MS && active.lastClickStep.selector === selector) return
-  active.lastClickStep = { at: now, selector }
-
   flushPendingFill(active)
   enqueue(active, { kind: "click", selectorCandidates: selectorCandidates(target), frame: "main" })
   active.lastClick = { el: target, at: now }
 }
 
-function notePointerDown(_active: State, event: PointerEvent) {
-  // The pointerdown only validates the gesture begins from real input; the trusted `click` is the recorded step.
-  void event.isTrusted
+function onInput(active: State, event: Event) {
+  if (!event.isTrusted || active.stopped) return
+  const target = event.target
+  if (active.mode === "sub") return reportSubframeInteraction(active)
+  if (target instanceof HTMLInputElement && target.type === "file") return
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) captureFill(active, target)
 }
 
 function onChange(active: State, event: Event) {
@@ -151,7 +159,8 @@ function onChange(active: State, event: Event) {
   if (target instanceof HTMLInputElement && (target.type === "checkbox" || target.type === "radio")) {
     // The click on the checkbox (or on its label) was the gesture; the change it caused is the same toggle.
     const last = active.lastClick
-    if (last && Date.now() - last.at < GESTURE_MS && (last.el === target || last.el.contains(target) || target.contains(last.el))) return
+    const label = last?.el.closest("label") as HTMLLabelElement | null
+    if (last && Date.now() - last.at < GESTURE_MS && (last.el === target || last.el.contains(target) || target.contains(last.el) || label?.control === target)) return
     flushPendingFill(active)
     enqueue(active, { kind: "check", selectorCandidates: selectorCandidates(target), checked: target.checked, frame: "main" })
     return
@@ -283,18 +292,17 @@ function cssSelectorFor(el: Element): string | undefined {
     if (byName) return byName
   }
   // A short ancestor chain with nth-of-type keeps the selector stable without a full path to <html>.
-  let selector = tag
+  const segments: string[] = []
   let current: Element | null = el
   for (let depth = 0; current && depth < 4 && current !== document.documentElement; depth++) {
     const node: Element = current
     const parent: Element | null = node.parentElement
-    if (!parent) break
-    const siblings = Array.from(parent.children).filter((child) => child.tagName === node.tagName)
+    const siblings = parent ? Array.from(parent.children).filter((child) => child.tagName === node.tagName) : [node]
     const nth = siblings.indexOf(node) + 1
-    selector = `${node.tagName.toLowerCase()}:nth-of-type(${nth}) > ${selector}`
-    current = parent
-    const scoped = unique(selector)
+    segments.unshift(`${node.tagName.toLowerCase()}:nth-of-type(${nth})`)
+    const scoped = unique(segments.join(" > "))
     if (scoped) return scoped
+    current = parent
   }
   return undefined
 }
@@ -353,7 +361,7 @@ async function pump(active: State): Promise<void> {
 
 /** Sends one item until the worker ACKs it, retrying briefly; false means the worker never confirmed. */
 async function sendOnce(active: State, item: OutboxItem): Promise<boolean> {
-  const message = { action: "macro.record", sessionId: active.sessionId, eventId: item.eventId, ...item.body }
+  const message = { action: "macro.record", sessionId: active.sessionId, documentId: active.documentId, eventId: item.eventId, ...item.body }
   for (let attempt = 0; attempt < RETRY_ATTEMPTS; attempt++) {
     if (active.stopped) return false
     try {
@@ -372,7 +380,12 @@ async function sendOnce(active: State, item: OutboxItem): Promise<boolean> {
 /** The Stop drain: push what is still queued (bounded), then tear the listeners down and answer the worker. */
 async function drainForStop(active: State): Promise<{ flushed: number; pending: number }> {
   const deadline = Date.now() + DRAIN_MS
-  while (active.outbox.length > 0 && Date.now() < deadline && !active.sending) await pump(active)
+  while (active.outbox.length > 0 && Date.now() < deadline && !active.sending) {
+    const before = active.outbox.length
+    await pump(active)
+    // A refused/lost event remains at the queue head; don't busy-spin until the deadline when no progress was made.
+    if (active.outbox.length >= before && !active.sending) break
+  }
   // Wait out one in-flight send so the count below is honest.
   while (active.sending && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50))
   const pending = active.outbox.length

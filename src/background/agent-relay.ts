@@ -53,8 +53,8 @@ import {
 const PROBE_TIMEOUT_MS = 3_000
 import { installPopupAdoption } from "./agent-relay/popups"
 import { macroRecordStatusFromJson, type MacroRecordStatus } from "../agent-relay/protocol"
-import { MacroStore, recordState } from "./macro-store"
-import { MacroActivity } from "./macro-activity"
+import { MacroStore, recordState } from "./macro/store"
+import { MacroActivity } from "./macro/activity"
 import { DebuggerHub } from "./debugger-hub"
 import { DebuggingBarNotice } from "./debugging-bar-notice"
 import { HandoffNotice } from "./handoff-notice"
@@ -93,6 +93,24 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
   let connectedAt: number | undefined
   const cdp = { count: 0, errors: 0 }
   const relayTabs = new Set<number>()
+  /** Toolbar lend clicks sent to a connected relay stay locked until its debugger.attach command settles. */
+  const toolbarPending = new Set<number>()
+  const toolbarPendingTimers = new Map<number, ReturnType<typeof setTimeout>>()
+  const markToolbarPending = (tabId: number) => {
+    const previous = toolbarPendingTimers.get(tabId)
+    if (previous) clearTimeout(previous)
+    toolbarPending.add(tabId)
+    toolbarPendingTimers.set(tabId, setTimeout(() => {
+      toolbarPending.delete(tabId)
+      toolbarPendingTimers.delete(tabId)
+    }, 15_000))
+  }
+  const settleToolbarPending = (tabId: number) => {
+    const timer = toolbarPendingTimers.get(tabId)
+    if (timer) clearTimeout(timer)
+    toolbarPendingTimers.delete(tabId)
+    toolbarPending.delete(tabId)
+  }
   let reloading = false
   const pageStatuses = new Map<number, PageStatus>()
   const badges = new Map<number, AgentBadge>()
@@ -296,6 +314,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     log.add("attach.flush", { tabs: queued.length })
     for (const [tabId, lending] of queued) {
       if (lending) ToolbarNotice.expect(tabId)
+      markToolbarPending(tabId)
       send({ method: "toolbar.clicked", params: { tabId } })
     }
   }
@@ -430,7 +449,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     badgesChanged: input.badgesChanged,
     forget,
     reload,
-    macroTabBlocked: (tabId) => MacroActivity.tabBlockedReason(tabId),
+    reserveMacroTab: (tabId) => MacroActivity.reserveAgentTab(tabId),
     setRelayInfo: (info) => {
       overrides = info.overrides
       autoUpdate = info.autoUpdate
@@ -443,6 +462,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     group: grouping.group,
     ungroup: grouping.ungroup,
     consumeCanceledUngroup,
+    toolbarAttachSettled: settleToolbarPending,
   })
 
   const connect = (reason: string) => {
@@ -720,60 +740,54 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       return queued === undefined ? badges.get(tabId) : queuedBadge(queued)
     },
     /** Whether this tab is lent to agents (or a lend is queued) — the context-menu item's title flips on it. */
-    isLent: (tabId: number) => relayTabs.has(tabId) || pendingAttach.has(tabId),
+    isLent: (tabId: number) => relayTabs.has(tabId) || pendingAttach.has(tabId) || toolbarPending.has(tabId),
     /** The user lets agents use this tab, or stops them (the toolbar button); toggles. */
     async attachTab(tabId: number) {
       log.add("attach.requested", { tabId, connected: !!open() })
-      // Wait for the queue a previous worker left: a click on a tab it holds is the user's second one.
-      await restored
-      // [browse-direct-recording] A tab the user is recording their own macro on is closed to agents: the lend is
-      // refused here (the agent session stays untouched) and the user hears why, once, from the notification.
-      const lending = !relayTabs.has(tabId) && !pendingAttach.has(tabId)
-      if (lending) {
-        const macroBlocked = MacroActivity.tabBlockedReason(tabId)
-        if (macroBlocked) {
-          log.add("attach.macroBlocked", { tabId, reason: macroBlocked })
-          await lendTab(tabId) // the click itself keeps the tab out of idle cleanup, like any lend click
-          await ToolbarNotice.failed(tabId, macroBlocked)
-          return
-        }
+      // Acquire the per-tab owner lock synchronously, before waiting for restored queues or the relay. A direct Start
+      // that races this click either wins first (and refuses the lend) or sees this owner lock and refuses its Start.
+      const claim = MacroActivity.reserveAgentTab(tabId)
+      if ("reason" in claim) {
+        log.add("attach.macroBlocked", { tabId, reason: claim.reason })
+        await ToolbarNotice.failed(tabId, claim.reason)
+        return
       }
-      // A click that reaches the relay always goes through: the relay may still hold the tab as an agent's after Chrome
-      // dropped its debugger (a navigation to chrome://, say), and the button must stay able to stop that agent. The
-      // attach reply then says why the tab couldn't be lent.
-      if (open() && status === "connected") {
-        // Queued and not sent yet: this click takes it back rather than queueing it a second time.
+      try {
+        // Wait for the queue a previous worker left: a click on a tab it holds is the user's second one.
+        await restored
+        // A click that reaches the relay always goes through: the relay may still hold the tab as an agent's after Chrome
+        // dropped its debugger (a navigation to chrome://, say), and the button must stay able to stop that agent.
+        const lending = !relayTabs.has(tabId) && !pendingAttach.has(tabId) && !toolbarPending.has(tabId)
+        if (open() && status === "connected") {
+          if (cancelPending(tabId)) return
+          if (lending) {
+            await lendTab(tabId)
+            ToolbarNotice.expect(tabId)
+            markToolbarPending(tabId)
+          }
+          return send({ method: "toolbar.clicked", params: { tabId } })
+        }
         if (cancelPending(tabId)) return
         if (lending) {
           await lendTab(tabId)
-          ToolbarNotice.expect(tabId)
+          const blocked = await ToolbarNotice.unavailable(tabId)
+          if (blocked) {
+            log.add("attach.unavailable", { tabId, reason: blocked })
+            return
+          }
         }
-        return send({ method: "toolbar.clicked", params: { tabId } })
-      }
-      // No relay yet: a second click takes the queued one back before anything else.
-      if (cancelPending(tabId)) return
-      if (lending) {
-        // The user clicked to keep an agent-opened tab, so take it off idle cleanup even if the page can't be queued.
-        await lendTab(tabId)
-        // A page that can't be attached can't be queued either; say why now instead of after a reconnect.
-        const blocked = await ToolbarNotice.unavailable(tabId)
-        if (blocked) {
-          log.add("attach.unavailable", { tabId, reason: blocked })
+        if (unusable(status)) {
+          log.add("attach.dropped", { reason: status, tabs: 1 })
           return
         }
+        pendingAttach.set(tabId, lending)
+        savePending()
+        input.badgesChanged()
+        attempts = 0
+        void connect("attach")
+      } finally {
+        claim.release()
       }
-      // This click woke a worker that was still starting, and the connection check may have found the browser unpaired
-      // or the relay too old while the page was judged. Such a relay never takes a queued click back; the next click
-      // opens the setup page.
-      if (unusable(status)) {
-        log.add("attach.dropped", { reason: status, tabs: 1 })
-        return
-      }
-      pendingAttach.set(tabId, lending)
-      savePending()
-      input.badgesChanged()
-      attempts = 0
-      void connect("attach")
     },
     /**
      * Content-script messages. Returns undefined when the message isn't for the relay link, true when

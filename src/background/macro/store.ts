@@ -1,6 +1,6 @@
-export * as MacroStore from "./macro-store"
-import { macroFromJson, macroRecordStatusFromJson, type MacroRecord, type MacroRecordStatus } from "../agent-relay/protocol"
-import { text } from "./agent-relay/wire"
+export * as MacroStore from "./store"
+import { macroFromJson, macroRecordStatusFromJson, type MacroRecord, type MacroRecordStatus } from "../../agent-relay/protocol"
+import { text } from "../agent-relay/wire"
 
 // [browse-macro] The macro record store (SPEC-2026-12-02, Task 1a). Every macro lives in one chrome.storage.local
 // value under `macroStore`, so a save is one atomic write. All mutations run through a single queue: two RPCs
