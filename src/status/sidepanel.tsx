@@ -189,12 +189,10 @@ function SidePanel() {
                   <h2>{macro.name || "Macro chưa đặt tên"}</h2>
                   <span class="macro-count">{macro.steps.length} bước</span>
                 </div>
-                <p class="macro-url">{macro.startUrl}</p>
                 <Show when={macro.incomplete}><p class="macro-warning">Bản ghi chưa hoàn chỉnh: {macro.incomplete?.reasons.join("; ")}</p></Show>
                 <Button variant="neutral" onClick={() => void run(macro)} disabled={!!busyId() || running() || waiting() || interrupted()}>
                   {busyId() === macro.id ? "Đang khởi chạy…" : "Chạy"}
                 </Button>
-                <p class="macro-run-note">Replay mô phỏng thao tác người dùng — một số trang có thể từ chối.</p>
               </article>
             )}</For>
           </section>

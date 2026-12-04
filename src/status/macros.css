@@ -135,7 +135,6 @@
 .macro-progress-heading strong { min-width: 0; }
 .macro-progress { color: var(--v2-text-text-muted); }
 .macro-actions { justify-content: flex-start; }
-.macro-run-note { color: var(--v2-text-text-faint); font-size: 12px; }
 
 .macro-manager {
   max-width: 1050px;
