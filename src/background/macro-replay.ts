@@ -524,6 +524,24 @@ export async function stop(): Promise<JsonObject> {
   return { stopped: true, runId: state.runId, macroId: state.macroId, stepIndex: state.stepIndex, phase: state.phase, total: state.total }
 }
 
+/** Dismiss a finished panel result without closing its replay tab; active or interrupted runs stay fail-safe. */
+export async function dismiss(runId: string): Promise<JsonObject> {
+  const state = await readState()
+  if (!state || state.runId !== runId || (state.status !== "complete" && state.status !== "failed"))
+    throw new Error("Chỉ có thể đóng kết quả replay đã kết thúc")
+  const session = beginSession(state.runId)
+  try {
+    const current = await readState()
+    if (!current || current.runId !== runId || (current.status !== "complete" && current.status !== "failed"))
+      throw new Error("Kết quả replay đã thay đổi; hãy tải lại panel")
+    await clearState()
+    if (await readState()) throw new Error("Không xoá được kết quả replay")
+    return { dismissed: true, runId }
+  } finally {
+    endOwnSession(session)
+  }
+}
+
 /** The run's current shape for `macros.run progress`; `{ idle: true }` when nothing is running. */
 export async function progress(): Promise<JsonObject> {
   const state = await readState()

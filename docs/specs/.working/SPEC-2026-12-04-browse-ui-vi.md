@@ -38,6 +38,7 @@ Date: 2026-12-04
 - D6: Error literals user-facing trong `macro-replay.ts`, `macro-store.ts`, `macro-runner.ts` dịch theo (render ngay trong panel/manager khi replay lỗi); test assertion trúng chuỗi được cập nhật cùng change. Trước khi dịch: grep `rust/` bảo đảm không có code nào khớp chuỗi tiếng Anh này.
 - D7: Unpaired/untrusted/incompatible khi click mục lend → replicate guard cũ (mở onboarding) trong menu handler, giữ đúng UX trước đây của click-to-lend.
 - D8: **Tooltip/badge/notification giữ tiếng Anh** (không thuộc 3 surface owner yêu cầu; test pin `queuedBadge`; tránh dịch nửa vời) — backlog riêng. `default_title` manifest giữ English, chỉ đổi text mô tả hành vi mới. Notification fallback panel đổi text để không nhắc đúng tên menu item vi.
+- D9 (UAT follow-up): Kết quả replay `complete`/`failed` có nút × để đóng khỏi Side Panel; đóng chỉ xoá marker kết quả, không đóng replay tab. Run `running`/`waiting-input`/`interrupted` không được dismiss — giữ Stop/Continue và fail-safe.
 - D5: Vẫn fork local, không push/release public.
 
 ## Approach
@@ -73,7 +74,7 @@ Date: 2026-12-04
 | # | Việc | Writes | Acceptance |
 | - | ---- | ------ | ---------- |
 | T1 | Flow + menu + icon | `src/background/index.ts`, `src/background/agent-relay.ts` (expose `isLent`), `public/manifest.json`, `public/icons/*` | Click icon mở/đóng panel; chuột phải có lend toggle (flip theo pre-click state, guard unpaired) + mở panel; icon mới ở toolbar/header/notification (gồm 3 notification icon-128: handoff/debugging-bar/toolbar-notice); tooltip/badge/notification giữ English (D8) |
-| T2 | Việt hoá UI + error strings | `src/status/{sidepanel,settings,macros,ui}.tsx`, `src/status/{relay-form,describe}.ts(x)`, `src/background/{macro-replay,macro-store}.ts`, `src/content/macro-runner.ts`, test assertions trúng chuỗi | 3 surface hiện tiếng Việt kể cả status/error; không mojibake; logic + control flow không đổi |
+| T2 | Việt hoá UI + error strings + đóng kết quả replay | `src/status/{sidepanel,settings,macros,ui}.tsx`, `src/status/{relay-form,describe}.ts(x)`, `src/background/{macro-replay,macro-store}.ts`, `src/content/macro-runner.ts`, test assertions trúng chuỗi | 3 surface tiếng Việt; nút × xoá marker terminal nhưng giữ replay tab; không thể dismiss run active/interrupted; không mojibake |
 | T3 | Version + changelog + gates | `scripts/version.ts set 0.1.7` (5 file version), `changelog/0.1.7.md` | typecheck/build/test/release-check (`--require-changelog --tag v0.1.7`) PASS |
 
 ## Assumptions
@@ -93,6 +94,7 @@ Date: 2026-12-04
 - R7 — Text sinh từ CLI ngoài repo (update summary, `macro.incomplete.reasons`, recording step reasons) giữ tiếng Anh — UAT #4 trừ ngoại lệ này.
 - R8 — Tooltip/badge/notification English (D8): hover icon vẫn English; owner muốn vi sau này làm riêng (phải cập nhật test pin `toolbar-queue`).
 - R9 — Menu title global per-extension, không per-tab; drift có thể sống qua browser restart — cosmetic, tự sửa lần click sau.
+- R10 — Replay result marker vốn được giữ qua panel/service-worker reload để phục hồi trạng thái; nếu không có dismiss sẽ để kết quả terminal nằm dai trong panel. Thêm dismiss chỉ cho complete/failed; không đụng tab và không cho ẩn running/waiting-input/interrupted.
 
 ## Verify
 
@@ -103,6 +105,7 @@ Date: 2026-12-04
   3. Icon mới hiển thị đúng ở toolbar, header trang Manage/Settings, panel, và các notification (handoff/debugging-bar/toolbar) đều dùng icon mới.
   4. Đọc 3 surface: tiếng Việt tự nhiên, không chữ dư tiếng Anh (trừ terms giữ và text sinh từ CLI — R7), không lỗi dấu.
   5. Run macro Kaneo daily vẫn pass (regression flow cũ).
+  6. Khi replay Complete hoặc Failed, nút × đóng kết quả và nó không xuất hiện lại khi mở panel; replay tab vẫn mở. Running/Waiting/Interrupted không có nút ×. Với interrupted, phải bấm Dừng để giữ fail-safe và giải phóng replay.
 
 ## Out of scope
 

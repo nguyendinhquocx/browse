@@ -33,6 +33,7 @@ function SidePanel() {
   const [startFailure, setStartFailure] = createSignal<{ macroId: string; message: string; stepIndex: number }>()
   const [loading, setLoading] = createSignal(true)
   const [busyId, setBusyId] = createSignal("")
+  const [dismissedRunId, setDismissedRunId] = createSignal("")
 
   const loadMacros = async () => {
     try {
@@ -59,7 +60,10 @@ function SidePanel() {
       const next = await request<MacroStatus>("status")
       setStatus(next)
       const progress = await request<Replay>("run", { action: "progress" })
-      setStatus((current) => ({ ...current, replay: progress?.idle ? undefined : progress }))
+      setStatus((current) => ({
+        ...current,
+        replay: progress?.idle || progress?.runId === dismissedRunId() ? undefined : progress,
+      }))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -105,6 +109,16 @@ function SidePanel() {
     setError("")
     try { await request("run", { action: "stop" }); await refresh() }
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+  }
+  const dismissReplay = async (runId: string) => {
+    setError("")
+    try {
+      await request("dismiss-run", { runId })
+      setDismissedRunId(runId)
+      setStatus((current) => ({ ...current, replay: current.replay?.runId === runId ? undefined : current.replay }))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    }
   }
 
   const currentReplay = () => status().replay
@@ -158,7 +172,7 @@ function SidePanel() {
       </Show>
       <Show when={startFailure()}>{(failure) => {
         const failedMacro = () => macros().find((macro) => macro.id === failure().macroId)
-        return <ReplayFailure macro={failedMacro()} replay={{ status: "failed", stepIndex: failure().stepIndex, total: failedMacro()?.steps.length ?? 0, reason: failure().message }} onOpen={openManager} />
+        return <ReplayFailure macro={failedMacro()} replay={{ status: "failed", stepIndex: failure().stepIndex, total: failedMacro()?.steps.length ?? 0, reason: failure().message }} onOpen={openManager} onDismiss={() => setStartFailure(undefined)} />
       }}</Show>
 
       <Show when={loading()} fallback={
@@ -197,6 +211,9 @@ function SidePanel() {
             <div class="macro-progress-heading">
               <strong>{replayMacro()?.name ?? "Chạy lại macro"}</strong>
               <span>{replayStep()} / {replay().total ?? 0}</span>
+              <Show when={replay().status === "complete"}>
+                <Button variant="ghost" size="small" aria-label="Đóng kết quả replay" onClick={() => void dismissReplay(replay().runId ?? "")}>×</Button>
+              </Show>
             </div>
             <p class="macro-progress" role="status">{replayLabel()}{replay().reason ? ` · ${replay().reason}` : ""}</p>
             <Show when={waiting()}>
@@ -213,7 +230,12 @@ function SidePanel() {
             </Show>
             <Show when={running() || interrupted()}><Button variant="neutral" onClick={() => void stopRun()}>Dừng</Button></Show>
             <Show when={currentReplay()?.status === "failed" || currentReplay()?.status === "interrupted"}>
-              <ReplayFailure macro={replayMacro()} replay={replay()} onOpen={openManager} />
+              <ReplayFailure
+                macro={replayMacro()}
+                replay={replay()}
+                onOpen={openManager}
+                onDismiss={replay().status === "failed" ? () => void dismissReplay(replay().runId ?? "") : undefined}
+              />
             </Show>
             <Show when={currentReplay()?.status === "complete"}><p>Replay hoàn tất</p></Show>
           </section>
@@ -224,7 +246,7 @@ function SidePanel() {
   )
 }
 
-function ReplayFailure(props: { macro?: MacroRecord; replay: Replay; onOpen: (id: string, step: number) => void }) {
+function ReplayFailure(props: { macro?: MacroRecord; replay: Replay; onOpen: (id: string, step: number) => void; onDismiss?: () => void }) {
   const index = props.replay.stepIndex ?? 0
   const step = () => props.macro?.steps[index]
   const candidates = () => {
@@ -234,7 +256,12 @@ function ReplayFailure(props: { macro?: MacroRecord; replay: Replay; onOpen: (id
   const action = () => step()?.kind ?? "hành động không rõ"
   return (
     <div class="macro-failure" role="alert">
-      <p><strong>{props.macro?.name ?? "Macro"}</strong> · bước {index + 1}/{props.replay.total ?? 0} · {action()}</p>
+      <div class="macro-progress-heading">
+        <p><strong>{props.macro?.name ?? "Macro"}</strong> · bước {index + 1}/{props.replay.total ?? 0} · {action()}</p>
+        <Show when={props.onDismiss}>
+          <Button variant="ghost" size="small" aria-label="Đóng kết quả replay" onClick={() => props.onDismiss?.()}>×</Button>
+        </Show>
+      </div>
       <p>{props.replay.reason ?? "Replay đã dừng."}</p>
       <Show when={candidates().length > 0}><p class="macro-candidates">Đã thử: {candidates().map((candidate) => `${candidate.type}: ${candidate.value}`).join(" · ")}</p></Show>
       <Show when={props.macro}><Button variant="neutral" onClick={() => props.onOpen(props.macro!.id, index)}>Mở trong trình quản lý</Button></Show>

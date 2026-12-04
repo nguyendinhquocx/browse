@@ -161,6 +161,9 @@ async function macroUi(message: unknown): Promise<unknown> {
       if (tab.windowId !== undefined) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
       return { opened: true }
     }
+    case "dismiss-run":
+      if (typeof params.runId !== "string") throw new Error("runId is required")
+      return await MacroReplay.dismiss(params.runId)
     case "run":
       switch (macroRunActionFromJson(params)) {
         case "start":

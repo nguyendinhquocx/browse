@@ -114,6 +114,48 @@ describe("running a macro", () => {
     expect(await MacroReplay.progress()).toEqual({ idle: true })
   })
 
+  test("dismissing a completed result clears its marker but leaves the replay tab open", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a")]))
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "complete")
+    const completed = await MacroReplay.progress()
+    expect(completed).toMatchObject({ status: "complete", macroId: saved.id })
+
+    const dismissed = await MacroReplay.dismiss(completed.runId as string)
+    expect(dismissed).toMatchObject({ dismissed: true, runId: completed.runId })
+    expect(await MacroReplay.progress()).toEqual({ idle: true })
+    expect(stub.state.tabs.has(completed.tabId as number)).toBe(true)
+  })
+
+  test("dismissing a failed result clears the marker", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a")]))
+    runnerReply = () => ({ ok: false, error: "target missing" })
+    await MacroReplay.start(saved.id)
+    await eventually(async () => (await MacroReplay.progress()).status === "failed")
+    const failed = await MacroReplay.progress()
+
+    await MacroReplay.dismiss(failed.runId as string)
+    expect(await MacroReplay.progress()).toEqual({ idle: true })
+  })
+
+  test("a terminal-result dismissal cannot hide an in-flight replay", async () => {
+    await openWindow()
+    const saved = await MacroStore.save(macro([click("#a")]))
+    let releaseStep: (() => void) | undefined
+    runnerReply = () => new Promise((resolve) => { releaseStep = () => resolve({ ok: true }) })
+    await MacroReplay.start(saved.id)
+    await eventually(() => dispatched.length === 1)
+    const running = await MacroReplay.progress()
+
+    await expect(MacroReplay.dismiss(running.runId as string)).rejects.toThrow("kết quả replay đã kết thúc")
+    expect(await MacroReplay.progress()).toMatchObject({ status: "running", runId: running.runId })
+    await MacroReplay.stop()
+    releaseStep!()
+    await eventually(async () => (await MacroReplay.progress()).idle === true)
+  })
+
   test("a double run is refused clearly; Stop clears it and a new run may start", async () => {
     await openWindow()
     const saved = await MacroStore.save(macro([click("#a")]))
