@@ -250,10 +250,19 @@ extension from your browser to finish.
 ## Macro record & replay
 
 Save a browser flow once, replay it from the Macro Panel whenever you like — no agent, no relay and no AI in the loop.
-Right-click the browse toolbar icon to open the Macro Panel, and **Manage** for import, export and editing.
+Open the side panel with the toolbar icon (or right-click it for the Macro Panel), and **Manage** for import, export
+and editing.
 
-**Two ways to record** — ask your agent, and the agent saves the steps with the `macros` tool:
+**Three ways to record** — the first one needs no agent at all:
 
+- **Record it yourself.** Press **Ghi macro** in the side panel and do the flow on the open tab — click, type, pick,
+  navigate. Press **Dừng**, name the recording, check the privacy note and press **Lưu macro**. The target tab is
+  fixed while you record (it wears a red **REC** badge), and you can close the panel while it captures. Recordings
+  the browser can't replay faithfully — iframes, new tabs, file pickers, multi-selects, a step lost to a navigation —
+  are saved as an incomplete macro that refuses to run until you record it again, so a partial never pretends to be
+  complete. Unsaved recordings stay local; once you press Lưu, the macro sits in the same store agents with Browse
+  access on this profile can read through `macros list`/`get` (with its non-redacted values), so review the privacy
+  note before saving.
 - **Show me how.** The agent calls `demonstrate` on a tab; a card asks you to do the flow while your clicks, typing and
   navigations are recorded, until you click **Continue** on the card. Password fields are never recorded: the step is
   saved redacted, and on replay the macro pauses and asks you to type the value on the replay tab, then Continue in the
@@ -272,8 +281,9 @@ arbitrary scripts. While a demo records, focusing a password field can wake the 
 the browser drop the recording connection; steps after that moment aren't captured.
 
 Macros live in your browser's extension storage, private to this browser profile, and are never uploaded anywhere.
-Export from **Manage** writes a JSON file you can import elsewhere; export warns when a macro contains non-redacted
-values.
+A recording you haven't saved yet is local to this profile and invisible to agents; after an explicit save it is
+readable by agents with Browse access on this profile, like every other macro. Export from **Manage** writes a JSON
+file you can import elsewhere; export warns when a macro contains non-redacted values.
 
 ## Tools
 
