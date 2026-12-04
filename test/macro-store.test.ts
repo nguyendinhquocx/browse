@@ -95,7 +95,7 @@ describe("macro store CRUD", () => {
     await MacroStore.remove(saved.id)
     expect(await MacroStore.get(saved.id)).toBeUndefined()
     expect((await MacroStore.list()).length).toBe(0)
-    expect(MacroStore.remove(saved.id)).rejects.toThrow(`Macro not found: ${saved.id}`)
+    expect(MacroStore.remove(saved.id)).rejects.toThrow(`Không tìm thấy macro: ${saved.id}`)
     expect(MacroStore.get("nope")).resolves.toBeUndefined()
   })
 
@@ -179,7 +179,7 @@ describe("macro store caps", () => {
     for (let i = 0; i < 100; i++) await MacroStore.save(macro())
     expect((await MacroStore.list()).length).toBe(100)
     const extra = macro()
-    expect(MacroStore.save(extra)).rejects.toThrow("Macro store is full (100 macros)")
+    expect(MacroStore.save(extra)).rejects.toThrow("Kho macro đã đầy (100 macro)")
     expect(await MacroStore.get(extra.id)).toBeUndefined()
     const oldest = (await MacroStore.list()).at(-1)!
     await MacroStore.remove(oldest.id)
@@ -192,7 +192,7 @@ describe("macro store caps", () => {
     await reset()
     const kept = await MacroStore.save(macro())
     const huge = macro({ steps: [{ kind: "fill", selectorCandidates: [{ type: "css", value: "#f" }], value: "x".repeat(1_100_000), frame: "main" }] })
-    expect(MacroStore.save(huge)).rejects.toThrow("1 MB budget")
+    expect(MacroStore.save(huge)).rejects.toThrow("1 MB")
     expect((await MacroStore.list()).map((entry) => entry.id)).toEqual([kept.id])
   })
 
@@ -200,7 +200,7 @@ describe("macro store caps", () => {
     await reset()
     const kept = await MacroStore.save(macro())
     failNextSet = new Error("QUOTA_BYTES quota exceeded")
-    expect(MacroStore.save(macro())).rejects.toThrow("Failed to write the macro store: QUOTA_BYTES quota exceeded")
+    expect(MacroStore.save(macro())).rejects.toThrow("Không ghi được kho macro: QUOTA_BYTES quota exceeded")
     expect((await MacroStore.list()).map((entry) => entry.id)).toEqual([kept.id])
   })
 })
@@ -326,11 +326,11 @@ describe("record status (macros.status skeleton)", () => {
     expect(await MacroStore.saveAll([first, second])).toBe(2)
     expect((await MacroStore.list()).length).toBe(2)
     // A duplicate against the live store refuses before any write: the store keeps exactly the 2 imported macros.
-    await expect(MacroStore.saveAll([macro(), { ...first }])).rejects.toThrow(new RegExp(`Duplicate macro id: ${first.id}`))
+    await expect(MacroStore.saveAll([macro(), { ...first }])).rejects.toThrow(new RegExp(`Trùng id macro: ${first.id}`))
     expect((await MacroStore.list()).length).toBe(2)
     // A duplicate inside the batch also refuses atomically.
     const shared = macro()
-    await expect(MacroStore.saveAll([shared, { ...shared }])).rejects.toThrow(/Duplicate macro id in the import batch/)
+    await expect(MacroStore.saveAll([shared, { ...shared }])).rejects.toThrow(/Trùng id macro trong đợt nhập/)
     expect((await MacroStore.list()).length).toBe(2)
   })
 
@@ -341,8 +341,8 @@ describe("record status (macros.status skeleton)", () => {
     expect(updated.steps[0]).toMatchObject({ selectorCandidates: [{ type: "css", value: "#new" }] })
     expect((await MacroStore.get(saved.id))?.steps[0]).toMatchObject({ selectorCandidates: [{ type: "css", value: "#new" }] })
     // An out-of-range step refuses while the macro still exists; after a concurrent delete the write refuses too.
-    await expect(MacroStore.updateStep(saved.id, 9, { kind: "click", selectorCandidates: [], frame: "main" })).rejects.toThrow(/no longer exists/)
+    await expect(MacroStore.updateStep(saved.id, 9, { kind: "click", selectorCandidates: [], frame: "main" })).rejects.toThrow(/không còn tồn tại/)
     await MacroStore.remove(saved.id)
-    await expect(MacroStore.updateStep(saved.id, 0, { kind: "click", selectorCandidates: [], frame: "main" })).rejects.toThrow(/deleted while you were editing/)
+    await expect(MacroStore.updateStep(saved.id, 0, { kind: "click", selectorCandidates: [], frame: "main" })).rejects.toThrow(/bị xoá khi bạn đang sửa/)
   })
 })

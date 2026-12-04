@@ -71,7 +71,7 @@ function Settings() {
     // The background reconnects on the change, and the relay names the browser afresh.
     void (next ? chrome.storage.local.set({ [BROWSER_NAME_KEY]: next }) : chrome.storage.local.remove(BROWSER_NAME_KEY)).then(() => {
       setName(undefined)
-      showToast({ title: next ? "Name saved" : "Name reset", description: "browse reconnects so agents see it.", variant: "success" })
+      showToast({ title: next ? "Đã lưu tên" : "Đã reset tên", description: "browse kết nối lại để agent thấy.", variant: "success" })
     })
   }
 
@@ -88,15 +88,15 @@ function Settings() {
   const copyDiagnostics = () =>
     void chrome.runtime
       .sendMessage({ action: AGENT_DIAGNOSTICS })
-      .then((response: { text?: string } | undefined) => navigator.clipboard.writeText(response?.text ?? "No diagnostics."))
-      .then(() => showToast({ title: "Diagnostics copied", description: "Paste them into a bug report.", variant: "success" }))
+      .then((response: { text?: string } | undefined) => navigator.clipboard.writeText(response?.text ?? "Không có chẩn đoán."))
+      .then(() => showToast({ title: "Đã sao chép chẩn đoán", description: "Dán vào báo cáo lỗi.", variant: "success" }))
 
   return (
     <main class="settings">
       <Brand
         end={
           <a class="link" href={chrome.runtime.getURL("onboarding.html")}>
-            Setup guide
+            Hướng dẫn cài đặt
           </a>
         }
       />
@@ -105,16 +105,16 @@ function Settings() {
           variant="neutral"
           onClick={() => {
             if (settingsWindowId === undefined) {
-              showToast({ title: "Could not open Macro Panel", description: "Use the extension icon context menu instead.", variant: "error" })
+              showToast({ title: "Không mở được bảng điều khiển", description: "Dùng menu chuột phải của icon extension.", variant: "error" })
               return
             }
             // Do not await or message the worker first: Chrome requires the opening call in this click gesture.
             void chrome.sidePanel.open({ windowId: settingsWindowId }).catch(() =>
-              showToast({ title: "Could not open Macro Panel", description: "Use the extension icon context menu instead.", variant: "error" }),
+              showToast({ title: "Không mở được bảng điều khiển", description: "Dùng menu chuột phải của icon extension.", variant: "error" }),
             )
           }}
         >
-          Open Macro Panel
+          Mở bảng điều khiển
         </Button>
       </div>
 
@@ -132,7 +132,7 @@ function Settings() {
                   icon={kind() === "reconnect" ? "refresh" : undefined}
                   onClick={kind() === "pair" ? openAdvanced : reconnect}
                 >
-                  {kind() === "pair" ? "Pair with a code" : "Reconnect"}
+                  {kind() === "pair" ? "Ghép nối bằng mã" : "Kết nối lại"}
                 </Button>
               )}
             </Show>
@@ -158,130 +158,130 @@ function Settings() {
 
         <Show when={state()?.update}>
           {(update) => (
-            <Section title="update available">
-              <p class="row-desc">{capitalized(update().summary)}. Run this in a terminal, or ask your agent to update browse:</p>
+            <Section title="cập nhật">
+              <p class="row-desc">{capitalized(update().summary)} (CLI). Chạy trong terminal, hoặc bảo agent cập nhật browse:</p>
               <CopyBox text={update().command} />
             </Section>
           )}
         </Show>
 
-        <Section title="this browser">
+        <Section title="trình duyệt này">
           <Row
-            label="Name for agents"
-            description="When several browsers connect to one relay, agents pick one by this name. The first to connect is the default."
+            label="Tên cho agent gọi"
+            description="Khi nhiều trình duyệt kết nối tới một relay, agent chọn theo tên này. Trình duyệt kết nối trước là mặc định."
           >
             <form class="name-form" onSubmit={saveName}>
               <TextInput
                 value={name() ?? storedName()}
                 onInput={(event) => setName(event.currentTarget.value)}
                 maxlength={60}
-                placeholder="Browser and computer"
-                aria-label="Name for agents"
+                placeholder="Trình duyệt và máy"
+                aria-label="Tên cho agent gọi"
                 autocomplete="off"
                 spellcheck={false}
               />
               <Button type="submit" variant="neutral">
-                Save
+                Lưu
               </Button>
             </form>
           </Row>
         </Section>
 
-        <Section title="agent tabs">
-          <Row label="Where agents open their tabs" description="In the background of your window, or one of their own.">
+        <Section title="tab của agent">
+          <Row label="Agent mở tab ở đâu" description="Ở nền cửa sổ của bạn, hoặc trong cửa sổ riêng của chúng.">
             <SegmentedControl
               class="seg-window"
               value={agentWindow()}
               onChange={(value) => value && setAgentWindow(value as AgentWindowPlacement)}
             >
-              <SegmentedControlItem value="current">Your window</SegmentedControlItem>
-              <SegmentedControlItem value="separate">Own window</SegmentedControlItem>
+              <SegmentedControlItem value="current">Cửa sổ của bạn</SegmentedControlItem>
+              <SegmentedControlItem value="separate">Cửa sổ riêng</SegmentedControlItem>
             </SegmentedControl>
           </Row>
           <Override overrides={state()?.overrides} setting="agentWindow" />
-          <Row label="Group tabs" description="One shared group, or one per task (the group name an agent gives its tabs).">
+          <Row label="Gộp tab" description="Một nhóm dùng chung, hoặc mỗi việc một nhóm (tên nhóm do agent đặt cho tab của nó).">
             <SegmentedControl
               class="seg-group"
               value={grouping()}
               onChange={(value) => value && setGrouping(value as AgentGrouping)}
             >
-              <SegmentedControlItem value="shared">All agents</SegmentedControlItem>
-              <SegmentedControlItem value="session">Per task</SegmentedControlItem>
-              <SegmentedControlItem value="none">None</SegmentedControlItem>
+              <SegmentedControlItem value="shared">Chung một nhóm</SegmentedControlItem>
+              <SegmentedControlItem value="session">Mỗi việc một nhóm</SegmentedControlItem>
+              <SegmentedControlItem value="none">Không gộp</SegmentedControlItem>
             </SegmentedControl>
           </Row>
           <Row
-            label="Collapse agent groups"
-            description="Folded away unless you're on one of their tabs (automatically), or left as you set them in the tab strip (never). A handoff still opens its group so you can find the tab."
+            label="Thu gọn nhóm agent"
+            description="Tự thu gọn trừ khi bạn đang ở tab thuộc nhóm đó (Tự động), hoặc giữ nguyên như bạn đặt trên thanh tab (Không bao giờ). Handoff vẫn mở nhóm để bạn tìm ra tab."
           >
             <SegmentedControl
               class="seg-collapse"
               value={collapse()}
               onChange={(value) => value && setCollapse(value as AgentGroupCollapse)}
             >
-              <SegmentedControlItem value="auto">Automatically</SegmentedControlItem>
-              <SegmentedControlItem value="off">Never</SegmentedControlItem>
+              <SegmentedControlItem value="auto">Tự động</SegmentedControlItem>
+              <SegmentedControlItem value="off">Không bao giờ</SegmentedControlItem>
             </SegmentedControl>
           </Row>
           <Row
-            label="Close idle tabs after"
-            description="Stays open while a script or recording runs, or a handoff waits."
+            label="Đóng tab rảnh sau"
+            description="Giữ mở trong lúc script hoặc phiên ghi đang chạy, hoặc handoff đang chờ."
           >
             <SegmentedControl class="seg-idle" value={String(idle())} onChange={(value) => value !== null && setIdle(Number(value))}>
-              <SegmentedControlItem value="10">10 min</SegmentedControlItem>
-              <SegmentedControlItem value="30">30 min</SegmentedControlItem>
-              <SegmentedControlItem value="60">1 hour</SegmentedControlItem>
-              <SegmentedControlItem value="0">Never</SegmentedControlItem>
+              <SegmentedControlItem value="10">10 phút</SegmentedControlItem>
+              <SegmentedControlItem value="30">30 phút</SegmentedControlItem>
+              <SegmentedControlItem value="60">1 giờ</SegmentedControlItem>
+              <SegmentedControlItem value="0">Không bao giờ</SegmentedControlItem>
             </SegmentedControl>
           </Row>
           <Row
-            label="Mute agent tabs"
-            description="Silent when agents open them, so nothing plays from a tab you aren't looking at."
+            label="Tắt tiếng tab agent"
+            description="Im lặng khi agent mở tab, để không thứ gì phát tiếng từ tab bạn không nhìn."
           >
             <Switch hideLabel checked={muted() === "on"} onChange={(on) => setMuted(on ? "on" : "off")}>
-              Mute agent tabs
+              Tắt tiếng tab agent
             </Switch>
           </Row>
         </Section>
 
-        <Section title="agent input">
+        <Section title="thao tác của agent">
           <Row
-            label="Human-like input"
-            description="Curved mouse paths, paced typing and scrolling. Off is faster, but easier for sites to flag as a bot."
+            label="Thao tác giống người thật"
+            description="Chuột đi đường cong, gõ chữ và cuộn có nhịp. Tắt thì nhanh hơn, nhưng dễ bị trang đánh dấu là bot."
           >
             <Switch hideLabel checked={human() === "on"} onChange={(on) => setHuman(on ? "on" : "off")}>
-              Human-like input
+              Thao tác giống người thật
             </Switch>
           </Row>
           <Override overrides={state()?.overrides} setting="humanInput" />
         </Section>
 
-        <Section title="handoffs">
+        <Section title="handoff">
           <Row
-            label="Notify me on every handoff"
-            description="A system notification as well as the card on the page. Off: only on recorded tabs, where there's no card."
+            label="Báo tôi ở mọi handoff"
+            description="Thông báo hệ thống kèm thẻ trên trang. Tắt: chỉ trên tab đã ghi, nơi không có thẻ."
           >
             <Switch hideLabel checked={notifications() === "always"} onChange={(on) => setNotifications(on ? "always" : "recording")}>
-              Notify me on every handoff
+              Báo tôi ở mọi handoff
             </Switch>
           </Row>
         </Section>
 
-        <Section title="labs">
+        <Section title="thử nghiệm">
           <Row
-            label="Save pages as PDF"
-            description="Experimental. Lets agents save a tab as a PDF file, laid out as the browser prints it. Restart your agent after turning it on."
+            label="Lưu trang thành PDF"
+            description="Thử nghiệm. Cho agent lưu tab thành file PDF, đúng bố cục trình duyệt in ra. Khởi động lại agent sau khi bật."
           >
             <Switch hideLabel checked={labsPdf() === "on"} onChange={(on) => setLabsPdf(on ? "on" : "off")}>
-              Save pages as PDF
+              Lưu trang thành PDF
             </Switch>
           </Row>
         </Section>
 
         <Show when={selfUpdatingInstall(state()?.autoUpdate) && state()?.autoUpdate}>
           {(autoUpdate) => (
-            <Section title="updates">
-              <Row label="When a new version is published" description={updateFacts(autoUpdate())}>
+            <Section title="cập nhật">
+              <Row label="Khi có phiên bản mới" description={updateFacts(autoUpdate())}>
                 <SegmentedControl
                   class="seg-update"
                   value={autoUpdate().mode}
@@ -289,17 +289,17 @@ function Settings() {
                     if (value === "on" || value === "notify" || value === "off") relay.send({ type: "autoUpdate.set", mode: value })
                   }}
                 >
-                  <SegmentedControlItem value="on">Install</SegmentedControlItem>
-                  <SegmentedControlItem value="notify">Tell me</SegmentedControlItem>
-                  <SegmentedControlItem value="off">Off</SegmentedControlItem>
+                  <SegmentedControlItem value="on">Cài luôn</SegmentedControlItem>
+                  <SegmentedControlItem value="notify">Báo tôi</SegmentedControlItem>
+                  <SegmentedControlItem value="off">Tắt</SegmentedControlItem>
                 </SegmentedControl>
               </Row>
               <Show when={autoUpdate().overriddenBy}>
                 {(variable) => (
                   <Note tone="warn">
-                    In effect:{" "}
-                    {({ on: "automatic", notify: "notify only", off: "off" } satisfies Record<AutoUpdateMode, string>)[autoUpdate().effective]}. Set
-                    by <code>{variable()}</code> on the relay.
+                    Đang áp dụng:{" "}
+                    {({ on: "tự động", notify: "chỉ báo tôi", off: "tắt" } satisfies Record<AutoUpdateMode, string>)[autoUpdate().effective]}. Đặt
+                    bởi <code>{variable()}</code> ở relay.
                   </Note>
                 )}
               </Show>
@@ -310,8 +310,8 @@ function Settings() {
         <div class="hr" />
         <details class="advanced" ref={advanced}>
           <summary class="advanced-summary">
-            <span class="advanced-title">advanced</span>
-            <span class="advanced-hint">relay address, pairing code, diagnostics</span>
+            <span class="advanced-title">nâng cao</span>
+            <span class="advanced-hint">địa chỉ relay, mã ghép nối, chẩn đoán</span>
             <Icon class="advanced-chevron" name="chevron-down" size="small" />
           </summary>
           <div class="advanced-body">
@@ -327,35 +327,35 @@ function Settings() {
             </Show>
             <RelayForm relay={relay} />
             <p class="row-desc">
-              <Rich text="The relay runs on this computer unless your agent runs on another one: run `browse set hostname 0.0.0.0` there, then enter that computer's Tailscale IP or name. A pairing code is only needed for a new relay, or after this browser was unpaired: run `browse pair` on the relay's computer. It works once, within 10 minutes." />
+              <Rich text="Relay chạy trên máy này trừ khi agent của bạn chạy trên máy khác: hãy chạy `browse set hostname 0.0.0.0` ở đó, rồi nhập IP hoặc tên Tailscale của máy đó. Mã ghép nối chỉ cần cho relay mới, hoặc sau khi trình duyệt này bị huỷ ghép nối: chạy `browse pair` trên máy chạy relay. Mã dùng được một lần, trong vòng 10 phút." />
             </p>
             <div class="actions">
               <Button variant="neutral" icon="refresh" onClick={reconnect}>
-                Reconnect
+                Kết nối lại
               </Button>
               <Button
                 variant="neutral"
                 onClick={() => {
                   relay.send({ type: "tabs.cleanup" })
-                  showToast({ title: "Agent tabs closed", variant: "success" })
+                  showToast({ title: "Đã đóng tab agent", variant: "success" })
                 }}
               >
-                Close agent tabs
+                Đóng tab agent
               </Button>
               <Button variant="neutral" icon="copy" onClick={copyDiagnostics}>
-                Copy diagnostics
+                Sao chép chẩn đoán
               </Button>
             </div>
             <p class="advanced-id">
-              Extension ID <code>{chrome.runtime.id}</code>
+              ID extension <code>{chrome.runtime.id}</code>
             </p>
           </div>
         </details>
       </section>
 
       <footer class="settings-foot">
-        Agents open their own tabs. To share one of yours, click the browse button on it. The debugging bar's button
-        (Cancel or OK) disconnects browse from every tab; click the browse button on a tab to lend it again.
+        Agent tự mở tab riêng của nó. Muốn chia sẻ một tab của bạn, bấm nút browse trên tab đó. Nút trên thanh debug
+        (Cancel hoặc OK) ngắt browse khỏi mọi tab; bấm lại nút browse trên tab đó để cho agent dùng tiếp.
       </footer>
       <Toast.Region />
     </main>
@@ -396,23 +396,23 @@ function Row(props: { label: string; description?: string; children: JSX.Element
 
 /** The connection in a few words, for the top of the card; Advanced has the long version. */
 function statusText(state: AgentRelayState | undefined) {
-  if (state === undefined) return "Connecting to the relay…"
+  if (state === undefined) return "Đang kết nối tới relay…"
   const remote = state.relay.remote ? state.relay.address : undefined
   switch (state.status) {
     case "connected":
-      return remote ? `Connected to the relay at ${remote}` : "Connected to the relay on this computer"
+      return remote ? `Đã kết nối relay tại ${remote}` : "Đã kết nối relay trên máy này"
     case "connecting":
-      return "Connecting to the relay…"
+      return "Đang kết nối tới relay…"
     case "conflict":
-      return "Another browser is using the relay"
+      return "Trình duyệt khác đang dùng relay"
     case "incompatible":
-      return "This extension and the relay don't match"
+      return "Extension này và relay không khớp nhau"
     case "unpaired":
-      return "Not paired with the relay"
+      return "Chưa ghép nối với relay"
     case "untrusted":
-      return "The relay didn't accept this browser"
+      return "Relay không chấp nhận trình duyệt này"
     default:
-      return remote ? `Waiting for the relay at ${remote}` : "Waiting for an agent"
+      return remote ? `Đang chờ relay tại ${remote}` : "Đang chờ agent"
   }
 }
 
@@ -422,19 +422,19 @@ function statusDetail(state: AgentRelayState | undefined) {
   const remote = state.relay.remote ? state.relay.address : undefined
   switch (state.status) {
     case "connected":
-      return state.browser ? `\`${state.browser.id}\` is how agents call this browser.` : "No agent is using a tab yet."
+      return state.browser ? `\`${state.browser.id}\` là tên agent gọi trình duyệt này.` : "Chưa agent nào dùng tab."
     case "offline":
       return remote
-        ? "It starts the first time an agent there uses the browse tools."
-        : "The relay starts the first time an agent uses the browse tools."
+        ? "Relay khởi động lần đầu khi một agent ở đó dùng công cụ browse."
+        : "Relay khởi động lần đầu khi một agent dùng công cụ browse."
     case "conflict":
-      return "Close browse in the other browser or profile, then reconnect."
+      return "Đóng browse trong trình duyệt hoặc profile kia, rồi kết nối lại."
     case "incompatible":
-      return "Update this extension and the browse CLI on this computer."
+      return "Cập nhật extension này và browse CLI trên máy này."
     case "unpaired":
-      return "Until it's paired, no agent can use this browser."
+      return "Trước khi ghép nối, không agent nào dùng được trình duyệt này."
     case "untrusted":
-      return "Enter a new code from `browse pair` on the relay's computer."
+      return "Nhập mã mới từ `browse pair` trên máy chạy relay."
     default:
       return undefined
   }
@@ -446,8 +446,8 @@ const primaryAction = (state: AgentRelayState | undefined) =>
 
 // A setting the relay's environment fixes wins over the page's; say so, with the value in effect.
 const overrideNotes: { [Key in keyof RelayOverrides]-?: { variable: string; labels: Record<NonNullable<RelayOverrides[Key]>, string> } } = {
-  agentWindow: { variable: "OPENCODE_BROWSER_AGENT_WINDOW", labels: { current: "in your window", separate: "in a separate window" } },
-  humanInput: { variable: "OPENCODE_BROWSER_HUMAN_INPUT", labels: { on: "on", off: "off" } },
+  agentWindow: { variable: "OPENCODE_BROWSER_AGENT_WINDOW", labels: { current: "trong cửa sổ của bạn", separate: "trong cửa sổ riêng" } },
+  humanInput: { variable: "OPENCODE_BROWSER_HUMAN_INPUT", labels: { on: "bật", off: "tắt" } },
 }
 function Override(props: { overrides: RelayOverrides | undefined; setting: keyof RelayOverrides }) {
   const value = () => props.overrides?.[props.setting]
@@ -455,8 +455,8 @@ function Override(props: { overrides: RelayOverrides | undefined; setting: keyof
     <Show when={value()}>
       {(current) => (
         <Note tone="warn">
-          In effect: {(overrideNotes[props.setting].labels as Record<string, string>)[current()]}. Set by{" "}
-          <code>{overrideNotes[props.setting].variable}</code> on the relay.
+          Đang áp dụng: {(overrideNotes[props.setting].labels as Record<string, string>)[current()]}. Đặt bởi{" "}
+          <code>{overrideNotes[props.setting].variable}</code> ở relay.
         </Note>
       )}
     </Show>
@@ -466,10 +466,10 @@ function Override(props: { overrides: RelayOverrides | undefined; setting: keyof
 /** The relay's update state, in a sentence or two. */
 function updateFacts(autoUpdate: NonNullable<AgentRelayState["autoUpdate"]>) {
   return [
-    autoUpdate.version ? `Installed: ${autoUpdate.version}${autoUpdate.channel === "dev" ? " (dev channel)" : ""}.` : "",
-    autoUpdate.pending ? `${autoUpdate.pending} is ready and switches in once no agent is using the browser.` : "",
-    !autoUpdate.pending && autoUpdate.latest && autoUpdate.latest !== autoUpdate.version ? `Newest: ${autoUpdate.latest}.` : "",
-    autoUpdate.checkFailed ? `Last update check failed: ${autoUpdate.checkFailed.replace(/[.!?]+$/, "")}.` : "",
+    autoUpdate.version ? `Đã cài: ${autoUpdate.version}${autoUpdate.channel === "dev" ? " (kênh dev)" : ""}.` : "",
+    autoUpdate.pending ? `${autoUpdate.pending} đã sẵn sàng và sẽ áp dụng khi không còn agent nào dùng trình duyệt.` : "",
+    !autoUpdate.pending && autoUpdate.latest && autoUpdate.latest !== autoUpdate.version ? `Mới nhất: ${autoUpdate.latest}.` : "",
+    autoUpdate.checkFailed ? `Lần kiểm tra cập nhật cuối thất bại: ${autoUpdate.checkFailed.replace(/[.!?]+$/, "")}.` : "",
   ]
     .filter(Boolean)
     .join(" ")

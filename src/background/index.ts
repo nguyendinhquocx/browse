@@ -1,7 +1,7 @@
 // Service worker: keeps the link to the local browse relay (agent-relay.ts), which drives tabs for agents. The
-// toolbar button lets agents use the current tab, or stops them (before setup, it opens the onboarding page). The
-// onboarding page (onboarding.html) walks through setup; the settings page (settings.html, the options page) shows the
-// connection.
+// toolbar button toggles the side panel; lending a tab to agents (or stopping them) lives in the action's context
+// menu, and before setup the menu sends the user to the onboarding page. The onboarding page (onboarding.html)
+// walks through setup; the settings page (settings.html, the options page) shows the connection.
 import { AGENT_DIAGNOSTICS, STATUS_PORT, type FromStatusPage, type ToStatusPage } from "../shared/protocol"
 import { createAgentRelay } from "./agent-relay"
 import { TabCleanup } from "./tab-cleanup"
@@ -12,19 +12,12 @@ import { MacroStore } from "./macro-store"
 // Neutral by default; amber while an agent runs, blue while it waits for the user.
 const BADGE_COLORS: Record<string, string> = { default: "#3b3b3b", RUN: "#b45309", WAIT: "#2563eb" }
 const pages = new Set<chrome.runtime.Port>()
-// The action icon remains lend-tab only; opening this feature is an explicit context-menu/Options gesture.
-void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => undefined)
+// Clicking the action icon toggles the side panel (Chrome closes it on a second click); with this behavior on,
+// `chrome.action.onClicked` never fires, so lending a tab lives in the context menu below.
+void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined)
 const agents = createAgentRelay({
   changed: (state) => broadcast({ type: "agents", state }),
   badgesChanged: () => void updateBadges(),
-})
-
-chrome.action.onClicked.addListener((tab) => {
-  // Before setup (or while the relay refuses this browser, or speaks another version) a click can't reach an agent:
-  // show the onboarding page, which says what to do, instead of queueing it silently.
-  const { status } = agents.state()
-  if (status === "unpaired" || status === "untrusted" || status === "incompatible") return void openOnboarding()
-  if (tab.id !== undefined) agents.attachTab(tab.id)
 })
 
 declare const __OPENCODE_BROWSER_TEST_HOOKS__: boolean
@@ -80,27 +73,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 })
 
 chrome.runtime.onInstalled.addListener((details) => {
-  // [browse-macro] Context menu is an explicit entry point; the toolbar click remains the lend-tab action above.
+  // [browse-ui-vi] The action menu is where lending lives now (the toolbar click toggles the side panel). Menu
+  // titles are global per extension, not per tab; a stale title fixes itself on the next click.
   void chrome.contextMenus.removeAll(() => {
-    void chrome.contextMenus.create({ id: "browse-macro-panel", title: "Macro Panel", contexts: ["action"] })
+    void chrome.contextMenus.create({ id: "browse-lend-tab", title: "Dùng tab này cho agent", contexts: ["action"] })
+    void chrome.contextMenus.create({ id: "browse-macro-panel", title: "Mở bảng điều khiển", contexts: ["action"] })
   })
   if (details.reason === "install") void chrome.tabs.create({ url: chrome.runtime.getURL("onboarding.html?first-run") })
 })
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId !== "browse-macro-panel") return
   const windowId = tab?.windowId
-  // [browse-macro] This call stays synchronous in the user-gesture handler; do not await before opening.
-  if (windowId !== undefined) void chrome.sidePanel.open({ windowId }).catch(() => notifyPanelFallback())
-  else notifyPanelFallback()
+  if (info.menuItemId === "browse-macro-panel") {
+    // [browse-macro] This call stays synchronous in the user-gesture handler; do not await before opening.
+    if (windowId !== undefined) void chrome.sidePanel.open({ windowId }).catch(() => notifyPanelFallback())
+    else notifyPanelFallback()
+    return
+  }
+  if (info.menuItemId !== "browse-lend-tab" || tab?.id === undefined) return
+  // Before setup (or while the relay refuses this browser, or speaks another version) a lend can't reach an agent:
+  // show the onboarding page, which says what to do, instead of queueing it silently.
+  const { status } = agents.state()
+  if (status === "unpaired" || status === "untrusted" || status === "incompatible") return void openOnboarding()
+  // The title flips on the state before this click: the menu title is global, so the label always describes the
+  // action the next click will take (agent-taken tabs drift until the next click — cosmetic only).
+  void chrome.contextMenus
+    .update("browse-lend-tab", { title: agents.isLent(tab.id) ? "Dùng tab này cho agent" : "Dừng cho agent dùng tab này" })
+    .catch(() => undefined)
+  agents.attachTab(tab.id)
 })
 
 function notifyPanelFallback() {
   void chrome.notifications.create({
     type: "basic",
     iconUrl: "icons/icon-48.png",
-    title: "Could not open Macro Panel",
-    message: "Open browse settings and choose Open Macro Panel instead.",
+    title: "Could not open the side panel",
+    message: "Right-click the browse toolbar icon and choose the panel again, or open browse settings.",
   })
 }
 

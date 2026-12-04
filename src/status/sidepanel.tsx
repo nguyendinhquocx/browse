@@ -90,7 +90,7 @@ function SidePanel() {
       await refresh()
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause)
-      const failedStep = /step (\d+)/i.exec(message)
+      const failedStep = /(?:step|b\u01b0\u1edbc) (\d+)/i.exec(message)
       setStartFailure({ macroId: macro.id, message, stepIndex: failedStep ? Math.max(0, Number(failedStep[1]) - 1) : 0 })
     } finally {
       setBusyId("")
@@ -114,22 +114,23 @@ function SidePanel() {
   const waiting = () => currentReplay()?.status === "waiting-input"
   const interrupted = () => currentReplay()?.status === "interrupted"
   const recording = () => status().recording
-  const relayLabel = () => relay.state()?.status === "connected" ? "Connected" : "Disconnected"
+  const relayState = () => relay.state()?.status === "connected" ? "connected" : "disconnected"
+  const relayLabel = () => relayState() === "connected" ? "Đã kết nối" : "Đã ngắt kết nối"
   const recordingLabel = () => {
-    if (recording()?.state === "active") return `Recording · ${recording()?.stepCount ?? 0} steps`
-    if (recording()?.state === "lost") return "Recording lost (relay restarted)"
-    if (recording()?.state === "stopped") return "Idle"
-    if (recording()?.state === "disconnected") return "Recording · waiting for browser"
-    return recording()?.state === "unknown" ? "Recording status unavailable" : "Idle"
+    if (recording()?.state === "active") return `Đang ghi · ${recording()?.stepCount ?? 0} bước`
+    if (recording()?.state === "lost") return "Mất phiên ghi (relay đã khởi động lại)"
+    if (recording()?.state === "stopped") return "Rảnh"
+    if (recording()?.state === "disconnected") return "Đang ghi · đang chờ trình duyệt"
+    return recording()?.state === "unknown" ? "Trạng thái ghi không khả dụng" : "Rảnh"
   }
   const replayLabel = () => {
     const state = currentReplay()?.status
-    if (state === "running") return "Running"
-    if (state === "waiting-input") return "Waiting for input"
-    if (state === "interrupted") return "Interrupted"
-    if (state === "failed") return "Error"
-    if (state === "complete") return "Complete"
-    return "Idle"
+    if (state === "running") return "Đang chạy"
+    if (state === "waiting-input") return "Đang chờ bạn nhập"
+    if (state === "interrupted") return "Bị gián đoạn"
+    if (state === "failed") return "Lỗi"
+    if (state === "complete") return "Hoàn tất"
+    return "Rảnh"
   }
   const openManager = (macroId: string, step: number) => {
     const query = new URLSearchParams({ macro: macroId, step: String(step + 1) })
@@ -141,14 +142,14 @@ function SidePanel() {
       <header class="macro-header">
         <div>
           <h1>Macros</h1>
-          <p class="macro-subtitle">Run saved browser flows without an agent.</p>
+          <p class="macro-subtitle">Chạy các flow trình duyệt đã lưu, không cần agent.</p>
         </div>
-        <a class="link" href={chrome.runtime.getURL("macros.html")} target="_blank">Manage</a>
+        <a class="link" href={chrome.runtime.getURL("macros.html")} target="_blank">Quản lý</a>
       </header>
 
-      <section class="macro-statuses" aria-label="Macro status">
-        <p><span class="status-dot" data-state={relayLabel().toLowerCase().replaceAll(" ", "-")} />Relay <strong>{relayLabel()}</strong></p>
-        <p>Recording <strong>{recordingLabel()}</strong></p>
+      <section class="macro-statuses" aria-label="Trạng thái macro">
+        <p><span class="status-dot" data-state={relayState()} />Relay <strong>{relayLabel()}</strong></p>
+        <p>Ghi <strong>{recordingLabel()}</strong></p>
         <p>Replay <strong>{replayLabel()}</strong></p>
       </section>
 
@@ -163,58 +164,58 @@ function SidePanel() {
       <Show when={loading()} fallback={
         <Show when={macros().length > 0} fallback={
           <section class="macro-empty">
-            <h2>No macros yet</h2>
-            <p>Record a user demo with <code>demonstrate</code>; the agent can save it as a macro.</p>
-            <p>Or ask the agent to record supported browser actions, then save the recorded steps.</p>
-            <a class="link" href="https://github.com/nguyendinhquocx/browse" target="_blank" rel="noreferrer">Recording documentation</a>
+            <h2>Chưa có macro nào</h2>
+            <p>Hãy ghi một demo thao tác bằng <code>demonstrate</code>; agent có thể lưu nó thành macro.</p>
+            <p>Hoặc bảo agent ghi các thao tác trình duyệt được hỗ trợ, rồi lưu lại các bước đã ghi.</p>
+            <a class="link" href="https://github.com/nguyendinhquocx/browse" target="_blank" rel="noreferrer">Tài liệu ghi macro</a>
           </section>
         }>
-          <section class="macro-list" aria-label="Saved macros">
+          <section class="macro-list" aria-label="Macro đã lưu">
             <For each={macros()}>{(macro) => (
               <article class="macro-card">
                 <div class="macro-card-title">
-                  <h2>{macro.name || "Untitled macro"}</h2>
-                  <span class="macro-count">{macro.steps.length} steps</span>
+                  <h2>{macro.name || "Macro chưa đặt tên"}</h2>
+                  <span class="macro-count">{macro.steps.length} bước</span>
                 </div>
                 <p class="macro-url">{macro.startUrl}</p>
-                <Show when={macro.incomplete}><p class="macro-warning">Incomplete recording: {macro.incomplete?.reasons.join("; ")}</p></Show>
+                <Show when={macro.incomplete}><p class="macro-warning">Bản ghi chưa hoàn chỉnh: {macro.incomplete?.reasons.join("; ")}</p></Show>
                 <Button variant="neutral" onClick={() => void run(macro)} disabled={!!busyId() || running() || waiting() || interrupted()}>
-                  {busyId() === macro.id ? "Starting…" : "Run"}
+                  {busyId() === macro.id ? "Đang khởi chạy…" : "Chạy"}
                 </Button>
-                <p class="macro-run-note">Replay uses synthetic input — some sites may reject it.</p>
+                <p class="macro-run-note">Replay mô phỏng thao tác người dùng — một số trang có thể từ chối.</p>
               </article>
             )}</For>
           </section>
         </Show>
       }>
-        <p class="macro-muted">Loading macros…</p>
+        <p class="macro-muted">Đang tải macro…</p>
       </Show>
 
       <Show when={currentReplay()}>
         {(replay) => (
-          <section class="macro-replay" aria-label="Replay progress">
+          <section class="macro-replay" aria-label="Tiến trình replay">
             <div class="macro-progress-heading">
-              <strong>{replayMacro()?.name ?? "Macro replay"}</strong>
+              <strong>{replayMacro()?.name ?? "Chạy lại macro"}</strong>
               <span>{replayStep()} / {replay().total ?? 0}</span>
             </div>
             <p class="macro-progress" role="status">{replayLabel()}{replay().reason ? ` · ${replay().reason}` : ""}</p>
             <Show when={waiting()}>
-              <p>Type directly on the replay tab, then confirm here to continue.</p>
+              <p>Nhập trực tiếp trên tab replay, rồi xác nhận ở đây để tiếp tục.</p>
               <div class="macro-actions">
-                <Button variant="neutral" onClick={() => void continueRun()}>Continue</Button>
-                <Button variant="neutral" onClick={() => void stopRun()}>Stop</Button>
+                <Button variant="neutral" onClick={() => void continueRun()}>Tiếp tục</Button>
+                <Button variant="neutral" onClick={() => void stopRun()}>Dừng</Button>
                 <Show when={currentReplay()?.tabId !== undefined}>
-                  <Button variant="neutral" aria-label="Switch to the replay tab" onClick={() => void request("open-tab", { tabId: currentReplay()?.tabId })}>
-                    Open replay tab
+                  <Button variant="neutral" aria-label="Chuyển sang tab replay" onClick={() => void request("open-tab", { tabId: currentReplay()?.tabId })}>
+                    Mở tab replay
                   </Button>
                 </Show>
               </div>
             </Show>
-            <Show when={running() || interrupted()}><Button variant="neutral" onClick={() => void stopRun()}>Stop</Button></Show>
+            <Show when={running() || interrupted()}><Button variant="neutral" onClick={() => void stopRun()}>Dừng</Button></Show>
             <Show when={currentReplay()?.status === "failed" || currentReplay()?.status === "interrupted"}>
               <ReplayFailure macro={replayMacro()} replay={replay()} onOpen={openManager} />
             </Show>
-            <Show when={currentReplay()?.status === "complete"}><p>Replay complete</p></Show>
+            <Show when={currentReplay()?.status === "complete"}><p>Replay hoàn tất</p></Show>
           </section>
         )}
       </Show>
@@ -230,13 +231,13 @@ function ReplayFailure(props: { macro?: MacroRecord; replay: Replay; onOpen: (id
     const current = step()
     return current && "selectorCandidates" in current ? current.selectorCandidates : []
   }
-  const action = () => step()?.kind ?? "unknown action"
+  const action = () => step()?.kind ?? "hành động không rõ"
   return (
     <div class="macro-failure" role="alert">
-      <p><strong>{props.macro?.name ?? "Macro"}</strong> · step {index + 1} of {props.replay.total ?? 0} · {action()}</p>
-      <p>{props.replay.reason ?? "Replay stopped."}</p>
-      <Show when={candidates().length > 0}><p class="macro-candidates">Candidates: {candidates().map((candidate) => `${candidate.type}: ${candidate.value}`).join(" · ")}</p></Show>
-      <Show when={props.macro}><Button variant="neutral" onClick={() => props.onOpen(props.macro!.id, index)}>Open in manager</Button></Show>
+      <p><strong>{props.macro?.name ?? "Macro"}</strong> · bước {index + 1}/{props.replay.total ?? 0} · {action()}</p>
+      <p>{props.replay.reason ?? "Replay đã dừng."}</p>
+      <Show when={candidates().length > 0}><p class="macro-candidates">Đã thử: {candidates().map((candidate) => `${candidate.type}: ${candidate.value}`).join(" · ")}</p></Show>
+      <Show when={props.macro}><Button variant="neutral" onClick={() => props.onOpen(props.macro!.id, index)}>Mở trong trình quản lý</Button></Show>
     </div>
   )
 }

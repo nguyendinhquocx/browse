@@ -48,20 +48,20 @@ export function RelayForm(props: { relay: Relay; help?: boolean; remote?: boolea
     <form class="relay-form" onSubmit={submit}>
       <div class="relay-fields">
         <Field>
-          <Field.Label>Relay address</Field.Label>
+          <Field.Label>Địa chỉ relay</Field.Label>
           <TextInput
             value={address()}
             onInput={(event) => {
               setEdited(true)
               setAddress(event.currentTarget.value)
             }}
-            placeholder={props.remote ? "100.64.0.1 or devbox" : "localhost:19988"}
+            placeholder={props.remote ? "100.64.0.1 hoặc devbox" : "localhost:19988"}
             autocomplete="off"
             spellcheck={false}
           />
         </Field>
         <Field>
-          <Field.Label>Pairing code</Field.Label>
+          <Field.Label>Mã ghép nối</Field.Label>
           <TextInput
             value={code()}
             onInput={(event) => setCode(event.currentTarget.value)}
@@ -73,12 +73,12 @@ export function RelayForm(props: { relay: Relay; help?: boolean; remote?: boolea
       </div>
       <Show when={props.help}>
         <p class="hint">
-          <Rich text="On the agent's computer, run `browse set hostname 0.0.0.0` and `browse pair`, then enter that computer's Tailscale IP or name and the code it prints. The code works once, within 10 minutes." />
+          <Rich text="Trên máy chạy agent, hãy chạy `browse set hostname 0.0.0.0` và `browse pair`, rồi nhập IP hoặc tên Tailscale của máy đó cùng mã được in ra. Mã dùng được một lần, trong vòng 10 phút." />
         </p>
       </Show>
       <div class="actions">
         <Button type="submit" variant="contrast" disabled={pending()}>
-          {pending() ? "Connecting…" : "Connect"}
+          {pending() ? "Đang kết nối…" : "Kết nối"}
         </Button>
       </div>
       <Show when={result()}>

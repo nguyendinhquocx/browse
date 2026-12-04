@@ -45,7 +45,7 @@ const sorted = (macros: readonly MacroRecord[]): MacroRecord[] =>
 
 /** Refuses a mutation that would break a cap; the caller then writes nothing, so the store stays as it was. */
 function checked(next: Stored): Stored {
-  if (next.macros.length > MAX_MACROS) throw new Error(`Macro store is full (${MAX_MACROS} macros); delete one first`)
+  if (next.macros.length > MAX_MACROS) throw new Error(`Kho macro đã đầy (${MAX_MACROS} macro); xoá bớt một cái đã`)
   const bytes = bytesOf(next)
   if (bytes > MAX_STORE_BYTES)
     throw new Error(
@@ -59,7 +59,7 @@ async function writeStore(next: Stored) {
     await chrome.storage.local.set({ [MACRO_STORE_KEY]: next })
   } catch (error) {
     // Chrome's own quota (or a corrupted write) says why it failed, in one place callers can recognize.
-    throw new Error(`Failed to write the macro store: ${text(error)}`)
+    throw new Error(`Không ghi được kho macro: ${text(error)}`)
   }
 }
 
@@ -91,12 +91,12 @@ export async function saveAll(macros: unknown[]): Promise<number> {
     const store = await readStore()
     const batchIds = new Set<string>()
     for (const record of records) {
-      if (batchIds.has(record.id)) throw new Error(`Duplicate macro id in the import batch: ${record.id}`)
+      if (batchIds.has(record.id)) throw new Error(`Trùng id macro trong đợt nhập: ${record.id}`)
       batchIds.add(record.id)
     }
     const liveIds = new Set(store.macros.map((existing) => existing.id))
     for (const id of batchIds)
-      if (liveIds.has(id)) throw new Error(`Duplicate macro id: ${id}. Delete or rename the existing macro before importing.`)
+      if (liveIds.has(id)) throw new Error(`Trùng id macro: ${id}. Xoá hoặc đổi tên macro đang có trước khi nhập.`)
     const kept = store.macros.filter((existing) => !batchIds.has(existing.id))
     const next = checked({ version: 1, macros: sorted([...kept, ...records]) })
     await writeStore(next)
@@ -110,8 +110,8 @@ export async function updateStep(macroId: string, stepIndex: number, step: unkno
   return enqueue(async () => {
     const store = await readStore()
     const current = store.macros.find((existing) => existing.id === macroId)
-    if (!current) throw new Error("This macro was deleted while you were editing. Reload the manager page.")
-    if (stepIndex < 0 || stepIndex >= current.steps.length) throw new Error(`Step ${stepIndex + 1} no longer exists in this macro`)
+    if (!current) throw new Error("Macro bị xoá khi bạn đang sửa. Tải lại trang quản lý.")
+    if (stepIndex < 0 || stepIndex >= current.steps.length) throw new Error(`Bước ${stepIndex + 1} không còn tồn tại trong macro này`)
     const steps = current.steps.slice()
     steps[stepIndex] = step as (typeof current.steps)[number]
     const record = macroFromJson({ ...current, steps })
@@ -133,7 +133,7 @@ export async function get(id: string): Promise<MacroRecord | undefined> {
 export function remove(id: string): Promise<void> {
   return enqueue(async () => {
     const store = await readStore()
-    if (!store.macros.some((macro) => macro.id === id)) throw new Error(`Macro not found: ${id}`)
+    if (!store.macros.some((macro) => macro.id === id)) throw new Error(`Không tìm thấy macro: ${id}`)
     await writeStore({ version: 1, macros: store.macros.filter((macro) => macro.id !== id) })
   })
 }

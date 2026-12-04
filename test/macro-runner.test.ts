@@ -186,7 +186,7 @@ describe("synthetic actions", () => {
     // A value the element refuses is a plain failure, not a silent pass.
     const stubborn = el("input", { type: "text" })
     Object.defineProperty(stubborn, "value", { get: () => "locked", set: () => undefined })
-    expect(() => performFill(stubborn as unknown as Element, "x")).toThrow("didn't stick")
+    expect(() => performFill(stubborn as unknown as Element, "x")).toThrow("không giữ được sau khi điền")
   })
 
   test("check sets the exact state (no toggle flip-flop) with input+change", () => {
@@ -207,7 +207,7 @@ describe("synthetic actions", () => {
     performSelect(select as unknown as Element, "b")
     expect((select as Record<string, unknown>).value).toBe("b")
     expect(eventsOf(select).map((event) => event.type)).toEqual(["input", "change"])
-    expect(() => performSelect(select as unknown as Element, "zzz")).toThrow("No option")
+    expect(() => performSelect(select as unknown as Element, "zzz")).toThrow("Không có lựa chọn")
   })
 
   test("press sends keydown/keyup (plus keypress for text keys) with keyCode and which set", () => {
@@ -231,11 +231,11 @@ describe("step replay (runStep)", () => {
   const step = (kind: string, fields: Record<string, unknown>) => ({ kind, frame: "main", ...fields })
 
   test("a redacted fill is refused outright — the user types it, replay never does", async () => {
-    await expect(runStep(env(), step("fill", { selectorCandidates: [{ type: "css", value: "#pw" }], value: "", redacted: true }))).rejects.toThrow("redacted")
+    await expect(runStep(env(), step("fill", { selectorCandidates: [{ type: "css", value: "#pw" }], value: "", redacted: true }))).rejects.toThrow("đã che")
   })
 
   test("the browser's own pages are refused", async () => {
-    await expect(runStep(env([], {}, "chrome://settings/"), step("click", { selectorCandidates: [{ type: "css", value: "#a" }] }))).rejects.toThrow("browser's own pages")
+    await expect(runStep(env([], {}, "chrome://settings/"), step("click", { selectorCandidates: [{ type: "css", value: "#a" }] }))).rejects.toThrow("nội bộ của trình duyệt")
   })
 
   test("click resolves through candidates and dispatches on the match", async () => {
@@ -252,7 +252,7 @@ describe("step replay (runStep)", () => {
     try {
       await expect(
         runStep({ document: doc([]), location: { href: "https://example.com/elsewhere" } as Location }, step("navigation", { mode: "assert", url: "https://example.com/dashboard" })),
-      ).rejects.toThrow("expected https://example.com/dashboard")
+      ).rejects.toThrow("mong đợi https://example.com/dashboard")
     } finally {
       setAssertArrivalForTests(10_000)
     }
@@ -293,13 +293,13 @@ describe("step replay (runStep)", () => {
   })
 
   test("wait fails plainly when the condition never arrives", async () => {
-    await expect(runStep(env([], {}, "https://example.com/a"), step("wait", { condition: "url", value: "https://example.com/never", timeoutMs: 0 }))).rejects.toThrow("not met within 0ms")
+    await expect(runStep(env([], {}, "https://example.com/a"), step("wait", { condition: "url", value: "https://example.com/never", timeoutMs: 0 }))).rejects.toThrow("không thỏa trong 0ms")
   })
 
   test("an unsupported step fails loudly with its reason; unknown shapes are refused", async () => {
     await expect(runStep(env(), step("unsupported", { reason: "eval may have side effects" }))).rejects.toThrow("eval may have side effects")
-    await expect(runStep(env(), { kind: "teleport", frame: "main" })).rejects.toThrow("Invalid macro step")
-    await expect(runStep(env(), { kind: "click", frame: "iframe" })).rejects.toThrow("Invalid macro step")
+    await expect(runStep(env(), { kind: "teleport", frame: "main" })).rejects.toThrow("Bước macro không hợp lệ")
+    await expect(runStep(env(), { kind: "click", frame: "iframe" })).rejects.toThrow("Bước macro không hợp lệ")
   })
 
   test("the message listener answers ok / ok:false and keeps the channel open", async () => {

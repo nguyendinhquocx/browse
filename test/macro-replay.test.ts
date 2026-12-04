@@ -118,11 +118,11 @@ describe("running a macro", () => {
     await openWindow()
     const saved = await MacroStore.save(macro([click("#a")]))
     await seedMarker({ macroId: saved.id, status: "running" })
-    expect(MacroReplay.start(saved.id)).rejects.toThrow("already running")
+    expect(MacroReplay.start(saved.id)).rejects.toThrow("Đang có replay")
     await seedMarker({ macroId: saved.id, status: "interrupted" })
-    expect(MacroReplay.start(saved.id)).rejects.toThrow("interrupted")
+    expect(MacroReplay.start(saved.id)).rejects.toThrow("bị gián đoạn")
     await seedMarker({ macroId: saved.id, status: "waiting-input" })
-    expect(MacroReplay.start(saved.id)).rejects.toThrow("waiting for your input")
+    expect(MacroReplay.start(saved.id)).rejects.toThrow("đang chờ bạn nhập")
     await MacroReplay.stop()
     expect(await MacroReplay.progress()).toEqual({ idle: true })
     // With the field clear, the same macro runs to completion.
@@ -151,10 +151,10 @@ describe("running a macro", () => {
   })
 
   test("missing macros and empty or non-replayable ones are refused before any tab or step", async () => {
-    expect(MacroReplay.start("macro-nope")).rejects.toThrow("Macro not found")
+    expect(MacroReplay.start("macro-nope")).rejects.toThrow("Không tìm thấy macro")
     await openWindow()
     await MacroStore.save(macro([]))
-    expect(MacroReplay.start(`macro-${next}`)).rejects.toThrow("has no steps")
+    expect(MacroReplay.start(`macro-${next}`)).rejects.toThrow("không có bước nào")
     await MacroStore.save(macro([{ kind: "unsupported", reason: "eval may have side effects", frame: "main" }], { incomplete: { reasons: ["eval"] } }))
     expect(MacroReplay.start(`macro-${next}`)).rejects.toThrow("eval may have side effects")
     expect(dispatched.length).toBe(0)
@@ -168,7 +168,7 @@ describe("running a macro", () => {
     await MacroReplay.recover()
     await eventually(async () => (await MacroReplay.progress()).status === "failed")
     expect(dispatched.length).toBe(0)
-    expect((await MacroReplay.progress()).reason).toContain("browser's own pages")
+    expect((await MacroReplay.progress()).reason).toContain("nội bộ của trình duyệt")
   })
 })
 
@@ -210,7 +210,7 @@ describe("write-ahead invariant (kill matrix)", () => {
     await MacroReplay.recover()
     await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
     expect(dispatched).toHaveLength(0)
-    expect((await MacroReplay.progress()).reason).toContain("replacement replay tab id could not be saved")
+    expect((await MacroReplay.progress()).reason).toContain("Không lưu được id tab thay thế")
   })
 
   test("browser restart after earlier steps does not reconstruct an unknown page state", async () => {
@@ -222,7 +222,7 @@ describe("write-ahead invariant (kill matrix)", () => {
     await MacroReplay.recover()
     await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
     expect(dispatched).toHaveLength(0)
-    expect((await MacroReplay.progress()).reason).toContain("replay tab was closed")
+    expect((await MacroReplay.progress()).reason).toContain("tab replay đã bị đóng")
   })
 
   test("killed after dispatch, before the completed marker: Interrupted, never re-dispatched", async () => {
@@ -232,9 +232,9 @@ describe("write-ahead invariant (kill matrix)", () => {
     await MacroReplay.recover()
     await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
     expect(dispatched.length).toBe(0) // the uncertain step is not replayed by anyone
-    expect((await MacroReplay.progress()).reason).toContain("may have run")
+    expect((await MacroReplay.progress()).reason).toContain("có thể đã chạy")
     // And it stays interrupted until the user stops it: a new Run is refused.
-    expect(MacroReplay.start(`macro-${next}`)).rejects.toThrow("interrupted")
+    expect(MacroReplay.start(`macro-${next}`)).rejects.toThrow("bị gián đoạn")
   })
 
   test("a refused marker write before dispatch: nothing is dispatched, the run fails with the reason", async () => {
@@ -244,7 +244,7 @@ describe("write-ahead invariant (kill matrix)", () => {
     await MacroReplay.start(saved.id)
     await eventually(async () => (await MacroReplay.progress()).status === "failed")
     expect(dispatched.length).toBe(0)
-    expect((await MacroReplay.progress()).reason).toContain("nothing was dispatched")
+    expect((await MacroReplay.progress()).reason).toContain("chưa dispatch gì")
     expect((await MacroReplay.progress()).reason).toContain("quota exceeded")
   })
 
@@ -257,7 +257,7 @@ describe("write-ahead invariant (kill matrix)", () => {
     // The step dispatched (its effect happened), but the marker never said so — no step may follow.
     expect(dispatched.length).toBe(1)
     expect(await readMarker()).toMatchObject({ stepIndex: 0, phase: "dispatch-uncertain" })
-    expect((await MacroReplay.progress()).reason).toContain("could not be saved")
+    expect((await MacroReplay.progress()).reason).toContain("không lưu được marker replay")
   })
 
   test("the run's own status writes never leave a `running` marker behind on an unexpected error", async () => {
@@ -267,7 +267,7 @@ describe("write-ahead invariant (kill matrix)", () => {
     runnerReply = () => ({ nonsense: true })
     await MacroReplay.start(saved.id)
     await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
-    expect((await MacroReplay.progress()).reason).toContain("answered nothing usable")
+    expect((await MacroReplay.progress()).reason).toContain("không rõ nội dung")
     void saved
   })
 })
@@ -297,7 +297,7 @@ describe("recorded redirects", () => {
     await MacroReplay.start(saved.id)
     await eventually(async () => (await MacroReplay.progress()).status === "interrupted")
     expect(dispatched.length).toBe(1)
-    expect((await MacroReplay.progress()).reason).toContain("navigated unexpectedly")
+    expect((await MacroReplay.progress()).reason).toContain("nhảy sang trang khác bất thường")
   })
 
   test("a goto dispatches, waits out the load, and the run continues with the next step", async () => {
@@ -475,7 +475,7 @@ describe("redacted fills (waiting-input)", () => {
     expect(dispatched.map((entry) => (entry.step as { selectorCandidates?: { value?: string }[] }).selectorCandidates?.[0]?.value)).toEqual(["#a"])
     const progress = await MacroReplay.progress()
     expect(progress).toMatchObject({ stepIndex: 1, phase: "before-dispatch", status: "waiting-input" })
-    expect(progress.reason).toContain("type the value on the replay tab")
+    expect(progress.reason).toContain("nhập giá trị trên tab replay")
     // The user typed the value on the tab and pressed Continue: the fill is never dispatched, the run resumes.
     const resumed = await MacroReplay.continueRun()
     expect(resumed.status).toBe("running")
@@ -497,7 +497,7 @@ describe("redacted fills (waiting-input)", () => {
   })
 
   test("Continue with nothing waiting is refused; the same for Stop", async () => {
-    expect(MacroReplay.continueRun()).rejects.toThrow("waiting for input")
-    expect(MacroReplay.stop()).rejects.toThrow("No macro replay is running")
+    expect(MacroReplay.continueRun()).rejects.toThrow("đang chờ nhập")
+    expect(MacroReplay.stop()).rejects.toThrow("Không có replay macro nào đang chạy")
   })
 })

@@ -38,6 +38,9 @@ Let the user's AI coding agent (through browse running on their computer) use th
 - `scripting`: Add the extension's handoff card only to tabs agents use (not to every page), so the user can finish a login or payment step and hand the tab back.
 - `webNavigation`: Notice when an agent's click opens a new tab or popup, so it joins the agent's tab group (and the agent's own window, if the user chose one), the user's current tab stays in front, and it closes with the agent's other tabs.
 - `notifications`: Tell the user an agent needs them while it records a tab (a recording must not show the in-page card), or on every handoff if the user chose that in browse's settings. Clicking the notification shows the tab. When notifications are turned off, the card is shown instead. Used for nothing else.
+- `contextMenus`: The action icon's right-click menu — lend this tab to agents (or stop them) and open the side panel. Only the extension's own icon menu; no menu is added to pages.
+- `sidePanel`: The side panel the toolbar button toggles: run saved macros and watch a replay's progress there.
+- Content script `content-macro.js` on all URLs at document idle: replays recorded macro steps (clicks, typing) on the replay tab and listens while the user records a demonstration. It runs nothing on pages the user doesn't start a record or replay for.
 - Host permission `<all_urls>`: Agents work on whatever site the user asks for, and the page shows a card when an agent waits for the user there.
 
 **Remote code:** No. All extension code ships in the package.

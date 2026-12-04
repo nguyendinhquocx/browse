@@ -43,9 +43,9 @@ describe("onboarding checklist", () => {
 
 describe("relay results", () => {
   test("say where, in plain words", () => {
-    expect(relayResultText("connected", "devbox:19988", false)).toBe("Connected to the relay at devbox:19988.")
-    expect(relayResultText("offline", "localhost:19988", false)).toContain("on this computer (localhost:19988)")
-    expect(relayResultText("offline", "devbox:19988", true)).toStartWith("Code saved.")
+    expect(relayResultText("connected", "devbox:19988", false)).toBe("Đã kết nối relay tại devbox:19988.")
+    expect(relayResultText("offline", "localhost:19988", false)).toContain("trên máy này (localhost:19988)")
+    expect(relayResultText("offline", "devbox:19988", true)).toStartWith("Đã lưu mã.")
   })
 
   test("mark commands as code", () => {

@@ -714,6 +714,8 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       const queued = pendingAttach.get(tabId)
       return queued === undefined ? badges.get(tabId) : queuedBadge(queued)
     },
+    /** Whether this tab is lent to agents (or a lend is queued) — the context-menu item's title flips on it. */
+    isLent: (tabId: number) => relayTabs.has(tabId) || pendingAttach.has(tabId),
     /** The user lets agents use this tab, or stops them (the toolbar button); toggles. */
     async attachTab(tabId: number) {
       log.add("attach.requested", { tabId, connected: !!open() })

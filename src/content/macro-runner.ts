@@ -52,11 +52,11 @@ function isStep(value: unknown): value is MacroStep {
 
 /** Replays one step. Exports the environment so tests run it against a fixture document. */
 export async function runStep(env: StepEnv, step: unknown): Promise<StepDetail | undefined> {
-  if (!isStep(step)) throw new Error("Invalid macro step")
+  if (!isStep(step)) throw new Error("Bước macro không hợp lệ")
   const href = env.location.href
   // Belt and braces: the background refuses to dispatch into the browser's own pages (and content scripts
   // never load there), so seeing one here means a message arrived from somewhere it shouldn't have.
-  if (/^(chrome|edge|brave|opera|vivaldi|devtools):/i.test(href)) throw new Error(`Replay can't run on the browser's own pages (${href.split(":")[0]}://)`)
+  if (/^(chrome|edge|brave|opera|vivaldi|devtools):/i.test(href)) throw new Error(`Replay không chạy trên trang nội bộ của trình duyệt (${href.split(":")[0]}://)`)
 
   switch (step.kind) {
     case "click": {
@@ -68,7 +68,7 @@ export async function runStep(env: StepEnv, step: unknown): Promise<StepDetail |
     case "fill": {
       // Defense in depth: a redacted fill never carries a value (schema refuses non-empty), so it must be done
       // by the user; the background pauses the run before dispatching it.
-      if (step.redacted === true) throw new Error("A redacted value is typed by you, not replayed")
+      if (step.redacted === true) throw new Error("Giá trị đã che do bạn tự nhập, không phải replay")
       const el = await resolveActionable(env.document, step.selectorCandidates)
       if (!el) throw new Error(noTarget(step.selectorCandidates))
       performFill(el, step.value)
@@ -96,7 +96,7 @@ export async function runStep(env: StepEnv, step: unknown): Promise<StepDetail |
     }
     case "navigation": {
       if (step.mode === "goto") {
-        if (!/^https?:/i.test(step.url)) throw new Error(`Replay can't navigate to ${step.url.split(":")[0]}: pages`)
+        if (!/^https?:/i.test(step.url)) throw new Error(`Replay không điều hướng tới ${step.url.split(":")[0]}: pages`)
         env.location.href = step.url
         return { navigating: "goto" }
       }
@@ -109,17 +109,17 @@ export async function runStep(env: StepEnv, step: unknown): Promise<StepDetail |
         }
       }
       if (!macroUrlMatches(env.location.href, step.url))
-        throw new Error(`The page is at ${env.location.href}, expected ${step.url}`)
+        throw new Error(`Trang đang ở ${env.location.href}, mong đợi ${step.url}`)
       return undefined
     }
     case "unsupported":
-      throw new Error(`This step was not recorded fully and can't be replayed: ${step.reason}`)
+      throw new Error(`Bước này chưa được ghi đủ nên không chạy lại được: ${step.reason}`)
   }
 }
 
 function noTarget(candidates: readonly MacroSelector[]): string {
-  const described = candidates.map((candidate) => `${candidate.type} ${JSON.stringify(candidate.value)}`).join(", then ")
-  return `No element matched within ${ACTION_DEADLINE_MS / 1000}s (${described})`
+  const described = candidates.map((candidate) => `${candidate.type} ${JSON.stringify(candidate.value)}`).join(", sau đó ")
+  return `Không phần tử nào khớp trong ${ACTION_DEADLINE_MS / 1000}s (${described})`
 }
 
 /** Tries the recorded candidates in order — role first (survives DOM reordering), then css (the exact
@@ -293,34 +293,34 @@ export function performFill(el: Element, value: string) {
   } else if ("value" in el) {
     ;(el as unknown as { value: string }).value = value
   } else {
-    throw new Error(`This element can't be filled (<${tag}>)`)
+    throw new Error(`Không điền vào được phần tử này (<${tag}>)`)
   }
   dispatchInputAndChange(el)
   const after = readBack()
-  if (after !== value) throw new Error(`The value didn't stick after filling (it reads ${JSON.stringify(after)})`)
+  if (after !== value) throw new Error(`Giá trị không giữ được sau khi điền (đang đọc ${JSON.stringify(after)})`)
 }
 
 export function performCheck(el: Element, checked: boolean) {
   const box = el as HTMLInputElement
-  if (typeof box.checked !== "boolean") throw new Error(`This element can't be checked (<${el.tagName.toLowerCase()}>)`)
+  if (typeof box.checked !== "boolean") throw new Error(`Không tick được phần tử này (<${el.tagName.toLowerCase()}>)`)
   if (box.checked !== checked) {
     box.checked = checked
     dispatchInputAndChange(el)
   }
-  if (box.checked !== checked) throw new Error(`The checkbox didn't take the ${checked ? "check" : "uncheck"}`)
+  if (box.checked !== checked) throw new Error(`Checkbox không nhận ${checked ? "lệnh tick" : "lệnh bỏ tick"}`)
 }
 
 export function performSelect(el: Element, value: string) {
   const select = el as HTMLSelectElement
-  if (!select.options || typeof select.value !== "string") throw new Error(`This element can't be selected (<${el.tagName.toLowerCase()}>)`)
+  if (!select.options || typeof select.value !== "string") throw new Error(`Không chọnđược phần tử này (<${el.tagName.toLowerCase()}>)`)
   const options = Array.from(select.options)
   if (!options.some((option) => option.value === value)) {
     const available = options.slice(0, 5).map((option) => JSON.stringify(option.value)).join(", ")
-    throw new Error(`No option ${JSON.stringify(value)} on this select (has ${available}${options.length > 5 ? ", …" : ""})`)
+    throw new Error(`Không có lựa chọn ${JSON.stringify(value)} trên select này (có ${available}${options.length > 5 ? ", …" : ""})`)
   }
   select.value = value
   dispatchInputAndChange(el)
-  if (select.value !== value) throw new Error(`The select didn't take ${JSON.stringify(value)}`)
+  if (select.value !== value) throw new Error(`Select không nhận ${JSON.stringify(value)}`)
 }
 
 const KEY_CODES: Record<string, number> = {
@@ -344,7 +344,7 @@ function keyInfo(raw: string): { key: string; code: string; keyCode: number; pri
  * for the keys that historically raised it, keyup — with `keyCode`/`which` set, which the constructor leaves 0. */
 export function pressKey(doc: Document, raw: string) {
   const target = doc.activeElement ?? doc.body
-  if (!target) throw new Error("No element to press the key on")
+  if (!target) throw new Error("Không có phần tử để bấm phím")
   const info = keyInfo(raw)
   const types = info.printable ? ["keydown", "keypress", "keyup"] : ["keydown", "keyup"]
   for (const type of types) {
@@ -362,7 +362,7 @@ async function performWait(env: StepEnv, condition: "url" | "selector", value: s
     if (condition === "url") {
       if (macroUrlMatches(env.location.href, value)) return
     } else if (matchCandidate(env.document, { type: "css", value })) return
-    if (Date.now() >= deadline) throw new Error(`The condition was not met within ${timeout}ms (${condition} ${JSON.stringify(value)})`)
+    if (Date.now() >= deadline) throw new Error(`Điều kiện không thỏa trong ${timeout}ms (${condition} ${JSON.stringify(value)})`)
     await sleep(WAIT_POLL_MS)
   }
 }

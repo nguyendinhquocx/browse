@@ -88,7 +88,7 @@ type Session = { aborted: boolean }
 let active: { runId: string; session: Session } | undefined
 
 function beginSession(runId: string): Session {
-  if (active) throw new Error(`A macro replay is already being driven here (${active.runId})`)
+  if (active) throw new Error(`Đang có replay macro chạy ở đây rồi (${active.runId})`)
   // Set synchronously, before any await: two racing callers must not both pass this line.
   const session: Session = { aborted: false }
   active = { runId, session }
@@ -133,10 +133,10 @@ async function getTab(tabId: number): Promise<chrome.tabs.Tab | undefined> {
 /** Why the tab's page must not be driven, or undefined when replay may dispatch here. */
 async function restrictedReason(url: string): Promise<string | undefined> {
   const vendor = /^(chrome|edge|brave|opera|vivaldi|devtools|view-source):/i.exec(url)
-  if (vendor) return `replay can't drive the browser's own pages (${vendor[1]}://) — record and replay regular websites`
+  if (vendor) return `replay không điều khiển được trang nội bộ của trình duyệt (${vendor[1]}://) — hãy ghi và chạy lại trên trang web thường`
   if (url.startsWith("file://")) {
     const allowed = await chrome.extension?.isAllowedFileSchemeAccess?.().catch(() => false)
-    if (allowed !== true) return `replay can't drive file:// pages until "Allow access to file URLs" is on for this extension`
+    if (allowed !== true) return `replay không điều khiển được trang file:// trước khi bật "Allow access to file URLs" cho extension này`
   }
   const scheme = (() => {
     try {
@@ -235,18 +235,18 @@ async function driveStep(entry: RunState, macro: MacroRecord, index: number, ses
 
   // Guard for macros stored before start's own refusal (older builds): fail loudly, never skip silently.
   if (step.kind === "unsupported")
-    return await stopAt(mark({}), "failed", `Step ${index + 1} can't be replayed: ${step.reason}. Re-record the macro.`)
+    return await stopAt(mark({}), "failed", `Bước ${index + 1} không chạy lại được: ${step.reason}. Hãy ghi lại macro.`)
 
   // A redacted fill has no recorded value — the user types it on the replay tab; Continue confirms and goes on.
   if (step.kind === "fill" && step.redacted === true) {
-    await persist(session, mark({ phase: "before-dispatch", status: "waiting-input", reason: `Step ${index + 1}: type the value on the replay tab, then Continue in the panel` }))
+    await persist(session, mark({ phase: "before-dispatch", status: "waiting-input", reason: `Bước ${index + 1}: nhập giá trị trên tab replay, rồi bấm Tiếp tục trong panel` }))
     return "stopped"
   }
 
   const tabId = entry.tabId
-  if (tabId === undefined) return await stopAt(mark({}), "interrupted", `Step ${index + 1}: the replay tab is unknown`)
+  if (tabId === undefined) return await stopAt(mark({}), "interrupted", `Bước ${index + 1}: không xác định được tab replay`)
   const tab = await getTab(tabId)
-  if (!tab) return await stopAt(mark({}), "interrupted", `Step ${index + 1}: the replay tab was closed`)
+  if (!tab) return await stopAt(mark({}), "interrupted", `Bước ${index + 1}: tab replay đã bị đóng`)
   const restricted = await restrictedReason(tab.url ?? "")
   if (restricted) return await stopAt(mark({}), "failed", `Step ${index + 1}: ${restricted}`)
   const urlBefore = tab.url ?? ""
@@ -259,12 +259,12 @@ async function driveStep(entry: RunState, macro: MacroRecord, index: number, ses
   const enteredWrite = await persist(session, entered)
   if (enteredWrite === "aborted") return "stopped"
   if (enteredWrite !== true)
-    return await stopAt(entry, "failed", `Step ${index + 1}: the replay marker could not be saved (${lastStorageError}); nothing was dispatched`)
+    return await stopAt(entry, "failed", `Bước ${index + 1}: không lưu được marker replay (${lastStorageError}); chưa dispatch gì`)
   if (sideEffect) {
     const uncertainWrite = await persist(session, mark({ phase: "dispatch-uncertain", status: "running" }))
     if (uncertainWrite === "aborted") return "stopped"
     if (uncertainWrite !== true)
-      return await stopAt(entered, "failed", `Step ${index + 1}: the replay marker could not be saved (${lastStorageError}); nothing was dispatched`)
+      return await stopAt(entered, "failed", `Bước ${index + 1}: không lưu được marker replay (${lastStorageError}); chưa dispatch gì`)
     // stop() may have landed while the marker was being written: no dispatch may follow it.
     if (session.aborted) return "stopped"
   }
@@ -277,10 +277,10 @@ async function driveStep(entry: RunState, macro: MacroRecord, index: number, ses
       // The goto very likely navigated the page away mid-message (killing the runner). Confirm from the tab:
       // loading, or a changed URL, counts as gone-through; anything else is an outcome we can't know.
       const after = await getTab(tabId)
-      if (!after) return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: the replay tab was closed while navigating`)
+      if (!after) return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Bước ${index + 1}: tab replay bị đóng giữa lúc điều hướng`)
       if (after.status === "loading" || (after.url ?? "") !== urlBefore)
         return await finishNavigation(entry, macro, index, tabId, session, urlBefore)
-      return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: the replay tab didn't confirm the navigation (${text(error)})`)
+      return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Bước ${index + 1}: tab replay không xác nhận việc điều hướng (${text(error)})`)
     }
     if (sideEffect) {
       // A click/submit may have navigated the tab and destroyed its old content-script response channel. Do not
@@ -296,22 +296,22 @@ async function driveStep(entry: RunState, macro: MacroRecord, index: number, ses
         if (arrived === "stopped") return "stopped"
         const settled = await getTab(tabId)
         if (next?.kind === "navigation" && next.mode === "assert" && (!settled || !macroUrlMatches(settled.url ?? "", next.url)))
-          return await stopAt(mark({ phase: "completed" }), "interrupted", `Step ${index + 1}: navigation did not reach the expected URL ${next.url}`)
+          return await stopAt(mark({ phase: "completed" }), "interrupted", `Bước ${index + 1}: điều hướng không tới được URL mong đợi ${next.url}`)
         return arrived
       }
       // The marker is uncertain and there is no explicit next-step acknowledgement: fail safe, never replay it.
-      return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: the replay tab stopped responding (${text(error)}); the step may have run`)
+      return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Bước ${index + 1}: tab replay không còn phản hồi (${text(error)}); bước có thể đã chạy`)
     }
-    return await stopAt(entered, "failed", `Step ${index + 1} failed: ${text(error)}`)
+    return await stopAt(entered, "failed", `Bước ${index + 1} lỗi: ${text(error)}`)
   }
   if (response === TIMED_OUT)
-    return await stopAt(mark(sideEffect ? { phase: "dispatch-uncertain" } : { phase: "before-dispatch" }), "interrupted", `Step ${index + 1}: the replay tab didn't answer within ${STEP_TIMEOUT_MS / 1000}s`)
+    return await stopAt(mark(sideEffect ? { phase: "dispatch-uncertain" } : { phase: "before-dispatch" }), "interrupted", `Bước ${index + 1}: tab replay không trả lời trong ${STEP_TIMEOUT_MS / 1000}s`)
   if (!isJsonObject(response) || response.ok !== true) {
-    const why = isJsonObject(response) && typeof response.error === "string" ? response.error : "the page answered nothing usable"
+    const why = isJsonObject(response) && typeof response.error === "string" ? response.error : "trang trả lời không rõ nội dung"
     // ok:false is the runner's own verdict after finishing its attempt — known not to have worked; anything
     // else (a garbled answer) leaves the outcome unknown and stops as Interrupted.
     if (sideEffect && !(isJsonObject(response) && response.ok === false))
-      return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: ${why}`)
+      return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Bước ${index + 1}: ${why}`)
     return await stopAt(entered, "failed", `Step ${index + 1} failed: ${why}`)
   }
 
@@ -320,7 +320,7 @@ async function driveStep(entry: RunState, macro: MacroRecord, index: number, ses
   const completedWrite = await persist(session, mark({ phase: "completed", status: "running" }))
   if (completedWrite === "aborted") return "stopped"
   if (completedWrite !== true)
-    return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1} ran, but the replay marker could not be saved (${lastStorageError})`)
+    return await stopAt(mark({ phase: "dispatch-uncertain" }), "interrupted", `Bước ${index + 1} đã chạy, nhưng không lưu được marker replay (${lastStorageError})`)
   if (session.aborted) return "stopped"
 
   if (navigating) return await finishNavigation(entry, macro, index, tabId, session, urlBefore)
@@ -356,16 +356,16 @@ async function finishNavigation(entry: RunState, macro: MacroRecord, index: numb
   const write = await persist(session, mark({ phase: "completed", status: "running" }))
   if (write === "aborted") return "stopped"
   if (write !== true) {
-    await finishWith(session, mark({ phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1} navigated, but the replay marker could not be saved (${lastStorageError})`)
+    await finishWith(session, mark({ phase: "dispatch-uncertain" }), "interrupted", `Bước ${index + 1} đã điều hướng, nhưng không lưu được marker replay (${lastStorageError})`)
     return "stopped"
   }
   const loaded = await waitForTabLoad(tabId, NAVIGATION_LOAD_TIMEOUT_MS)
   if (loaded === "closed") {
-    await finishWith(session, mark({ phase: "completed" }), "interrupted", `Step ${index + 1}: the replay tab was closed while navigating`)
+    await finishWith(session, mark({ phase: "completed" }), "interrupted", `Bước ${index + 1}: tab replay bị đóng giữa lúc điều hướng`)
     return "stopped"
   }
   if (loaded === "timeout") {
-    await finishWith(session, mark({ phase: "completed" }), "interrupted", `Step ${index + 1}: the page never finished loading after the navigation`)
+    await finishWith(session, mark({ phase: "completed" }), "interrupted", `Bước ${index + 1}: trang không tải xong sau khi điều hướng`)
     return "stopped"
   }
   if (session.aborted) return "stopped"
@@ -380,7 +380,7 @@ async function checkUnexpectedNavigation(entry: RunState, macro: MacroRecord, in
   const tab = await getTab(tabId)
   if (!tab) {
     // The step itself completed; the tab going away afterwards is what stops the run.
-    await finishWith(session, mark(index, { phase: "completed" }), "interrupted", `Step ${index + 1}: the replay tab was closed`)
+    await finishWith(session, mark(index, { phase: "completed" }), "interrupted", `Bước ${index + 1}: tab replay đã bị đóng`)
     return "stopped"
   }
   const urlAfter = tab.url ?? ""
@@ -404,18 +404,18 @@ async function checkUnexpectedNavigation(entry: RunState, macro: MacroRecord, in
     const beforeWrite = await persist(session, mark(index + 1, { phase: "before-dispatch", status: "running" }))
     if (beforeWrite === "aborted") return "stopped"
     if (beforeWrite !== true) {
-      await finishWith(session, mark(index, { phase: "completed" }), "interrupted", `The replay marker could not be saved (${lastStorageError})`)
+      await finishWith(session, mark(index, { phase: "completed" }), "interrupted", `Không lưu được marker replay (${lastStorageError})`)
       return "stopped"
     }
     const doneWrite = await persist(session, mark(index + 1, { phase: "completed", status: "running" }))
     if (doneWrite === "aborted") return "stopped"
     if (doneWrite !== true) {
-      await finishWith(session, mark(index + 1, { phase: "before-dispatch" }), "interrupted", `The replay marker could not be saved (${lastStorageError})`)
+      await finishWith(session, mark(index + 1, { phase: "before-dispatch" }), "interrupted", `Không lưu được marker replay (${lastStorageError})`)
       return "stopped"
     }
     return index + 2
   }
-  await finishWith(session, mark(index, { phase: "dispatch-uncertain" }), "interrupted", `Step ${index + 1}: the page navigated unexpectedly to ${urlAfter}`)
+  await finishWith(session, mark(index, { phase: "dispatch-uncertain" }), "interrupted", `Bước ${index + 1}: trang nhảy sang trang khác bất thường: ${urlAfter}`)
   return "stopped"
 }
 
@@ -435,7 +435,7 @@ async function drive(entry: RunState, macro: MacroRecord, session: Session): Pro
     await persist(session, final)
   } catch (error) {
     // A bug or an unexpected failure: leave a terminal marker, never a `running` one recovery would re-drive.
-    await persist(session, { ...entry, status: "failed", reason: `Replay stopped unexpectedly: ${text(error)}` })
+    await persist(session, { ...entry, status: "failed", reason: `Replay dừng bất thường: ${text(error)}` })
   } finally {
     endOwnSession(session)
   }
@@ -447,15 +447,15 @@ export async function start(macroId: string): Promise<RunState> {
   const existing = await readState()
   if (existing && ACTIVE_STATUSES.includes(existing.status))
     throw new Error(
-      `A replay is already ${existing.status === "running" ? "running" : existing.status === "waiting-input" ? "waiting for your input" : "interrupted"} (step ${existing.stepIndex + 1} of ${existing.total}). Stop it first.`,
+      `Đang có replay ${existing.status === "running" ? "đang chạy" : existing.status === "waiting-input" ? "đang chờ bạn nhập" : "bị gián đoạn"} (bước ${existing.stepIndex + 1}/${existing.total}). Dừng nó trước.`,
     )
   const macro = await MacroStore.get(macroId)
-  if (!macro) throw new Error(`Macro not found: ${macroId}`)
-  if (macro.steps.length === 0) throw new Error(`Macro “${macro.name}” has no steps to replay`)
+  if (!macro) throw new Error(`Không tìm thấy macro: ${macroId}`)
+  if (macro.steps.length === 0) throw new Error(`Macro “${macro.name}” không có bước nào để chạy lại`)
   const stuck = macro.steps.findIndex((step) => step.kind === "unsupported")
   if (stuck !== -1)
     throw new Error(
-      `Macro “${macro.name}” can't be replayed: step ${stuck + 1} was not recorded fully (${(macro.steps[stuck] as { reason: string }).reason}). Re-record it.`,
+      `Macro “${macro.name}” không chạy lại được: bước ${stuck + 1} chưa được ghi đủ (${(macro.steps[stuck] as { reason: string }).reason}). Hãy ghi lại.`,
     )
 
   const runId = crypto.randomUUID()
@@ -463,19 +463,19 @@ export async function start(macroId: string): Promise<RunState> {
   try {
     const initial: RunState = { runId, macroId, stepIndex: 0, phase: "before-dispatch", startedAt: Date.now(), status: "running", total: macro.steps.length }
     if ((await persist(session, initial)) !== true)
-      throw new Error(`The replay marker could not be saved (${lastStorageError}); nothing was run`)
+      throw new Error(`Không lưu được marker replay (${lastStorageError}); chưa chạy gì`)
     // The replay tab opens in the background, so Run doesn't steal the user's place; waiting-input tells them
     // where to type.
     const tab = await chrome.tabs.create({ url: macro.startUrl, active: false }).catch((error: unknown) => {
-      throw new Error(`Failed to open the replay tab: ${text(error)}`)
+      throw new Error(`Không mở được tab replay: ${text(error)}`)
     })
-    if (tab.id === undefined) throw new Error("The opened replay tab has no id")
+    if (tab.id === undefined) throw new Error("Tab replay vừa mở không có id")
     const opened: RunState = { ...initial, tabId: tab.id }
     if ((await persist(session, opened)) !== true)
-      throw new Error(`The replay marker could not be saved (${lastStorageError}); nothing was run`)
+      throw new Error(`Không lưu được marker replay (${lastStorageError}); chưa chạy gì`)
     const loaded = await waitForTabLoad(tab.id, START_LOAD_TIMEOUT_MS)
-    if (loaded === "closed") throw new Error("The replay tab was closed before the start page loaded")
-    if (loaded === "timeout") throw new Error(`The start page didn't finish loading within ${START_LOAD_TIMEOUT_MS / 1000}s`)
+    if (loaded === "closed") throw new Error("Tab replay bị đóng trước khi trang khởi đầu tải xong")
+    if (loaded === "timeout") throw new Error(`Trang khởi đầu không tải xong trong ${START_LOAD_TIMEOUT_MS / 1000}s`)
     void drive(opened, macro, session)
     return opened
   } catch (error) {
@@ -490,21 +490,21 @@ export async function start(macroId: string): Promise<RunState> {
  * dispatched — the user just did it. */
 export async function continueRun(): Promise<RunState> {
   const state = await readState()
-  if (!state || state.status !== "waiting-input") throw new Error("No macro replay is waiting for input")
+  if (!state || state.status !== "waiting-input") throw new Error("Không có replay macro nào đang chờ nhập")
   const session = beginSession(state.runId)
   try {
     const macro = await MacroStore.get(state.macroId)
-    if (!macro) return await conclude(session, state, "interrupted", "The macro was deleted while its replay waited for input")
+    if (!macro) return await conclude(session, state, "interrupted", "Macro bị xoá trong lúc replay chờ bạn nhập")
     const tab = state.tabId !== undefined ? await getTab(state.tabId) : undefined
-    if (!tab) return await conclude(session, state, "interrupted", "The replay tab was closed while waiting for your input")
+    if (!tab) return await conclude(session, state, "interrupted", "Tab replay bị đóng trong lúc chờ bạn nhập")
     const expected = originOf(macro.startUrl)
     const actual = originOf(tab.url ?? "")
     if (!expected || actual !== expected)
-      return await conclude(session, state, "interrupted", `The replay tab is now on ${actual ?? "an unknown page"}; expected ${expected}`)
+      return await conclude(session, state, "interrupted", `Tab replay giờ đang ở ${actual ?? "một trang không rõ"}; mong đợi ${expected}`)
     // The fill was done by hand: the step is done, and the run goes on from the step after it.
     const resumed: RunState = { ...state, phase: "completed", status: "running", reason: undefined }
     if ((await persist(session, resumed)) !== true)
-      return await conclude(session, state, "interrupted", `The replay marker could not be saved (${lastStorageError})`)
+      return await conclude(session, state, "interrupted", `Không lưu được marker replay (${lastStorageError})`)
     void drive(resumed, macro, session)
     return resumed
   } catch (error) {
@@ -517,7 +517,7 @@ export async function continueRun(): Promise<RunState> {
  * the marker is cleared, so nothing auto-resumes and a new Run may start. */
 export async function stop(): Promise<JsonObject> {
   const state = await readState()
-  if (!state) throw new Error("No macro replay is running")
+  if (!state) throw new Error("Không có replay macro nào đang chạy")
   const session = sessionOf(state.runId)
   if (session) session.aborted = true
   await clearState()
@@ -552,11 +552,11 @@ export async function recover(): Promise<void> {
   try {
     const macro = await MacroStore.get(state.macroId)
     if (!macro) {
-      await conclude(session, state, "interrupted", "The macro was deleted before its replay finished")
+      await conclude(session, state, "interrupted", "Macro bị xoá trước khi replay hoàn tất")
       return
     }
     if (state.phase === "dispatch-uncertain") {
-      await conclude(session, state, "interrupted", `Step ${state.stepIndex + 1} was in flight when the worker restarted; the step may have run`)
+      await conclude(session, state, "interrupted", `Bước ${state.stepIndex + 1} đang thực hiện khi worker khởi động lại; bước có thể đã chạy`)
       return
     }
 
@@ -569,7 +569,7 @@ export async function recover(): Promise<void> {
         try {
           tab = await chrome.tabs.create({ url: macro.startUrl, active: false })
         } catch (error) {
-          await conclude(session, state, "interrupted", `The replay tab was lost before step 1 and could not be reopened (${text(error)})`)
+          await conclude(session, state, "interrupted", `Mất tab replay trước bước 1 và không mở lại được (${text(error)})`)
           return
         }
         if (tab.id === undefined) {
@@ -578,7 +578,7 @@ export async function recover(): Promise<void> {
         }
         resumable = { ...state, tabId: tab.id }
         if ((await persist(session, resumable)) !== true) {
-          await conclude(session, state, "interrupted", `The replacement replay tab id could not be saved (${lastStorageError}); nothing was dispatched`)
+          await conclude(session, state, "interrupted", `Không lưu được id tab thay thế (${lastStorageError}); chưa dispatch gì`)
           return
         }
       }
@@ -591,7 +591,7 @@ export async function recover(): Promise<void> {
     void drive(resumable, macro, session)
   } catch (error) {
     endOwnSession(session)
-    await persist(session, { ...state, status: "failed", reason: `Recovery failed: ${text(error)}` }).catch(() => undefined)
+    await persist(session, { ...state, status: "failed", reason: `Khôi phục thất bại: ${text(error)}` }).catch(() => undefined)
   }
 }
 

@@ -8,26 +8,26 @@ export type RelayResult = Extract<ToStatusPage, { type: "relay.result" }>
 
 /** The line both pages show when the relay's CLI is out of date; backticks mark the command. */
 export const cliUpdateText = (notice: CliUpdateNotice) =>
-  `browse ${notice.current} is out of date (${notice.latest} is out). Run \`${notice.command}\`.`
+  `browse ${notice.current} cũ rồi (mới nhất là ${notice.latest}). Chạy \`${notice.command}\`.`
 
 /** What Connect led to, under the relay form. `codeSent`: the extension now holds the code it was given. */
 export function relayResultText(result: RelayResult["status"], address: string, codeSent: boolean) {
   const local = address.startsWith("localhost:")
-  const at = local ? `on this computer (${address})` : `at ${address}`
+  const at = local ? `trên máy này (${address})` : `tại ${address}`
   return {
-    "invalid-address": "That isn't an address. Use localhost, or a host or IP with an optional port: 100.64.0.2 or devbox.tailnet.ts.net:19988.",
-    "invalid-code": "That isn't a pairing code. Enter the 8 characters `browse pair` prints on the relay's computer (XXXX-XXXX).",
-    connected: `Connected to the relay ${at}.`,
-    connecting: `The relay ${at} hasn't answered yet. This updates when it does.`,
+    "invalid-address": "Địa chỉ không hợp lệ. Dùng localhost, hoặc host/IP kèm cổng tuỳ chọn: 100.64.0.2 hoặc devbox.tailnet.ts.net:19988.",
+    "invalid-code": "Mã ghép nối chưa đúng. Nhập 8 ký tự mà `browse pair` in ra trên máy chạy relay (XXXX-XXXX).",
+    connected: `Đã kết nối relay ${at}.`,
+    connecting: `Relay ${at} chưa trả lời. Có gì mới sẽ tự cập nhật khi nó trả lời.`,
     offline: codeSent
-      ? `Code saved. No relay answered ${at} yet; it pairs as soon as one runs there (within 10 minutes of \`pair\`).`
+      ? `Đã lưu mã. Chưa relay nào trả lời ${at}; sẽ ghép nối ngay khi có relay chạy ở đó (trong 10 phút kể từ \`pair\`).`
       : local
-        ? `No relay answered ${at}. It starts the first time an agent uses the browse tools.`
-        : `No relay answered ${at}. Check the address, that an agent has started the relay there, and that \`browse set hostname 0.0.0.0\` was run there.`,
-    unpaired: `The relay ${at} answered, but this browser isn't paired with it. Run \`browse pair\` there and enter the code it prints.`,
-    untrusted: `The relay ${at} didn't accept the pairing. Run \`browse pair\` there and enter the new code it prints.`,
-    conflict: `The relay ${at} answered, but browse in another browser or profile is connected to it.`,
-    incompatible: `The relay ${at} and this extension speak different protocols. Update both, then reconnect.`,
+        ? `Chưa relay nào trả lời ${at}. Relay khởi động lần đầu khi một agent dùng công cụ browse.`
+        : `Chưa relay nào trả lời ${at}. Kiểm tra lại địa chỉ, xem agent đã khởi động relay ở đó chưa, và đã chạy \`browse set hostname 0.0.0.0\` ở đó chưa.`,
+    unpaired: `Relay ${at} đã trả lời, nhưng trình duyệt này chưa ghép nối với nó. Chạy \`browse pair\` ở đó rồi nhập mã được in ra.`,
+    untrusted: `Relay ${at} không nhận việc ghép nối này. Chạy \`browse pair\` ở đó rồi nhập mã mới được in ra.`,
+    conflict: `Relay ${at} đã trả lời, nhưng browse trong trình duyệt hoặc profile khác đang kết nối tới nó.`,
+    incompatible: `Relay ${at} và extension này nói hai giao thức khác nhau. Cập nhật cả hai phía rồi kết nối lại.`,
   }[result]
 }
 
@@ -40,29 +40,29 @@ export function describeStatus(state: AgentRelayState, unpacked: boolean) {
   const tabs = state.tabs.length
   const remote = state.relay.remote ? state.relay.address : undefined
   if (state.status === "connected") {
-    const connected = remote ? `Connected to the relay at ${remote}.` : "Connected."
-    return tabs ? `${connected} Agents are using ${tabs} tab${tabs === 1 ? "" : "s"}.` : `${connected} No agent is using a tab yet.`
+    const connected = remote ? `Đã kết nối relay tại ${remote}.` : "Đã kết nối."
+    return tabs ? `${connected} Agents đang dùng ${tabs} tab.` : `${connected} Chưa agent nào dùng tab.`
   }
-  if (state.status === "connecting") return "Connecting to the relay…"
+  if (state.status === "connecting") return "Đang kết nối tới relay…"
   if (state.status === "conflict")
-    return "browse in another browser or profile is connected. Close it there (or quit that browser), then click Reconnect."
+    return "browse trong trình duyệt hoặc profile khác đang kết nối. Đóng nó ở đó (hoặc thoát hẳn trình duyệt đó), rồi bấm Kết nối lại."
   if (state.status === "incompatible" && state.skew === "update-cli")
-    return `This extension is newer than the browse CLI on this computer. Update the CLI: run \`${state.autoUpdate ? cliUpdateCommand(state.autoUpdate) : installCommand}\` (with automatic updates on, it catches up by itself within a day), then click Reconnect.`
+    return `Extension này mới hơn browse CLI trên máy này. Cập nhật CLI: chạy \`${state.autoUpdate ? cliUpdateCommand(state.autoUpdate) : installCommand}\` (bật tự động cập nhật thì nó tự bắt kịp trong vòng một ngày), rồi bấm Kết nối lại.`
   if (state.status === "incompatible" && state.skew === "update-extension")
     return state.unpacked || unpacked
       ? unpackedReloadAdvice
-      : "This extension is older than the browse CLI on this computer. Chrome updates it within a few hours; to update now, open chrome://extensions, turn on Developer mode and click Update."
-  if (state.status === "incompatible") return "This extension and the installed CLI don't match. Run the install command again, then click Reconnect."
+      : "Extension này cũ hơn browse CLI trên máy này. Chrome sẽ tự cập nhật trong vài giờ; muốn cập nhật ngay, mở chrome://extensions, bật Developer mode rồi bấm Update."
+  if (state.status === "incompatible") return "Extension này và CLI đang cài không khớp nhau. Chạy lại lệnh cài đặt, rồi bấm Kết nối lại."
   if (state.status === "unpaired")
-    return "Not paired yet. Run the install command from the setup page, or enter a pairing code under Advanced; until then no agent can use this browser."
+    return "Chưa ghép nối. Chạy lệnh cài đặt từ trang hướng dẫn, hoặc nhập mã ghép nối trong phần Nâng cao; cho tới khi đó không agent nào dùng được trình duyệt này."
   if (state.status === "untrusted" && remote)
-    return `The relay at ${remote} didn't pair with this browser, so it was refused. Run \`browse pair\` there, then enter the code under Advanced.`
+    return `Relay tại ${remote} không ghép nối với trình duyệt này nên đã bị từ chối. Chạy \`browse pair\` ở đó, rồi nhập mã trong phần Nâng cao.`
   if (state.status === "untrusted")
     return state.unpacked
-      ? "The relay on this computer didn't pair with this browser, so it was refused. Run the install command again, or enter a code from `browse pair` under Advanced."
-      : "The relay on this computer didn't pair with this browser, so it was refused. Enter a new code from `browse pair` under Advanced, or update the CLI."
-  if (remote) return `Waiting for the relay at ${remote}. It starts the first time an agent there uses the browse tools.`
-  return "Waiting for an agent. The relay starts the first time an agent uses the browse tools."
+      ? "Relay trên máy này không ghép nối với trình duyệt này nên đã bị từ chối. Chạy lại lệnh cài đặt, hoặc nhập mã từ `browse pair` trong phần Nâng cao."
+      : "Relay trên máy này không ghép nối với trình duyệt này nên đã bị từ chối. Nhập mã mới từ `browse pair` trong phần Nâng cao, hoặc cập nhật CLI."
+  if (remote) return `Đang chờ relay tại ${remote}. Relay khởi động lần đầu khi một agent ở đó dùng công cụ browse.`
+  return "Đang chờ agent. Relay khởi động lần đầu khi một agent dùng công cụ browse."
 }
 
 /** Text split into plain parts and `code` parts, for rendering. */

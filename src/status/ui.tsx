@@ -87,14 +87,14 @@ export function createFlash(label: string, done: string) {
 
 /** A command or prompt to copy, in monospace, with a Copy button. */
 export function CopyBox(props: { text: string; label?: string }) {
-  const [label, flash] = createFlash("Copy", "Copied")
+  const [label, flash] = createFlash("Sao chép", "Đã sao chép")
   return (
     <div class="copy-box" aria-label={props.label}>
       <code>{props.text}</code>
       <Button
         size="small"
         variant="ghost"
-        icon={label() === "Copied" ? "check" : "copy"}
+        icon={label() === "Đã sao chép" ? "check" : "copy"}
         onClick={() => void navigator.clipboard.writeText(props.text).then(flash)}
       >
         {label()}
