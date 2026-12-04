@@ -1,7 +1,8 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { render } from "solid-js/web"
 import { Button } from "@opencode/ui/button"
 import { macroFromJson, type MacroRecord, type MacroRecordStatus } from "../agent-relay/protocol"
+import type { DirectState } from "../background/macro-recording"
 import { applyColorScheme, createRelay } from "./ui"
 import { visibleReplay } from "./replay-state"
 import "./pages.css"
@@ -18,7 +19,7 @@ type Replay = {
   reason?: string
   tabId?: number
 }
-type MacroStatus = { relay?: string; recording?: MacroRecordStatus; replay?: Replay }
+type MacroStatus = { relay?: string; recording?: MacroRecordStatus; replay?: Replay; direct?: DirectState }
 
 async function request<T>(method: string, params?: Record<string, unknown>): Promise<T> {
   const result = await chrome.runtime.sendMessage({ action: "macro.ui", method, params })
@@ -35,6 +36,13 @@ function SidePanel() {
   const [loading, setLoading] = createSignal(true)
   const [busyId, setBusyId] = createSignal("")
   const [dismissedRunId, setDismissedRunId] = createSignal("")
+  // [browse-direct-recording] The owner's own Ghi → Đang ghi → Dừng → draft → Lưu/Bỏ flow.
+  const [recordName, setRecordName] = createSignal("")
+  const [recordBusy, setRecordBusy] = createSignal("")
+  let windowId: number | undefined
+  let nameField: HTMLInputElement | undefined
+  let startButton: HTMLButtonElement | undefined
+  let nameSyncedFor = ""
 
   const loadMacros = async () => {
     try {
@@ -72,6 +80,9 @@ function SidePanel() {
   onMount(() => {
     void loadMacros()
     void refresh()
+    void chrome.windows.getCurrent().then((win) => {
+      windowId = win?.id
+    })
     const poll = setInterval(() => void refresh(), 900)
     const changed = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
       if (area === "local" && STORE_KEY in changes) void loadMacros()
@@ -126,14 +137,18 @@ function SidePanel() {
   const waiting = () => currentReplay()?.status === "waiting-input"
   const interrupted = () => currentReplay()?.status === "interrupted"
   const recording = () => status().recording
+  const direct = () => status().direct
   const relayState = () => relay.state()?.status === "connected" ? "connected" : "disconnected"
   const relayLabel = () => relayState() === "connected" ? "Đã kết nối" : "Đã ngắt kết nối"
-  const recordingLabel = () => {
-    if (recording()?.state === "active") return `Đang ghi · ${recording()?.stepCount ?? 0} bước`
-    if (recording()?.state === "lost") return "Mất phiên ghi (relay đã khởi động lại)"
-    if (recording()?.state === "stopped") return "Rảnh"
-    if (recording()?.state === "disconnected") return "Đang ghi · đang chờ trình duyệt"
-    return recording()?.state === "unknown" ? "Trạng thái ghi không khả dụng" : "Rảnh"
+  // The Ghi row describes the owner's direct recorder; an active agent recording takes the row instead (its
+  // state is separate — a relay unknown/offline never becomes a direct error).
+  const ghiLabel = () => {
+    if (recording()?.state === "active") return "Agent đang ghi"
+    const d = direct()
+    if (d?.phase === "recording" || d?.phase === "reconnecting") return `Đang ghi · ${d.stepCount} bước`
+    if (d?.phase === "starting") return "Đang bắt đầu"
+    if (d?.draft) return "Chờ xử lý bản ghi"
+    return "Rảnh"
   }
   const replayLabel = () => {
     const state = currentReplay()?.status
@@ -149,6 +164,61 @@ function SidePanel() {
     void chrome.tabs.create({ url: chrome.runtime.getURL(`macros.html#${query}`) })
   }
 
+  // --- direct recording actions ---
+  const runRecord = async (method: string, params: Record<string, unknown> = {}, onDone?: () => void) => {
+    setRecordBusy(method)
+    setError("")
+    try {
+      await request(method, { ...params, ...(method === "record.start" || method === "record.restart" ? { windowId } : {}) })
+      await refresh()
+      onDone?.()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+      await refresh()
+    } finally {
+      setRecordBusy("")
+    }
+  }
+  const startRecording = () => void runRecord("record.start", {}, () => startButton?.scrollIntoView({ block: "nearest" }))
+  const stopRecording = () =>
+    void runRecord("record.stop", {}, () => {
+      // After a keyboard Stop the name field is the next thing the user edits.
+      setTimeout(() => {
+        nameField?.focus()
+        nameField?.scrollIntoView({ block: "nearest" })
+      }, 50)
+    })
+  const discardDraft = () => void runRecord("record.discard", {}, () => startButton?.focus())
+  const restartDraft = () => void runRecord("record.restart")
+  const saveDraft = async () => {
+    setRecordBusy("record.save")
+    setError("")
+    try {
+      await request("record.save", { name: recordName() })
+      await refresh()
+      await loadMacros()
+      startButton?.focus()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setRecordBusy("")
+    }
+  }
+  const renameDraft = (name: string) => {
+    setRecordName(name)
+    void request("record.rename", { name }).catch(() => undefined)
+  }
+  const draft = () => direct()?.draft
+  // Keep the editable name in step with the draft it belongs to, without clobbering what the user is typing.
+  createEffect(() => {
+    const current = draft()
+    if (!current || current.macroId === nameSyncedFor) return
+    nameSyncedFor = current.macroId
+    setRecordName(current.name)
+  })
+  const partialDraft = () => !!draft() && (draft()!.state === "interrupted" || !!draft()!.incomplete?.reasons.length)
+  const zeroDraft = () => !!draft() && draft()!.stepCount === 0
+
   return (
     <main class="macro-app macro-panel">
       <header class="macro-header">
@@ -161,9 +231,25 @@ function SidePanel() {
 
       <section class="macro-statuses" aria-label="Trạng thái macro">
         <p><span class="status-dot" data-state={relayState()} />Relay <strong>{relayLabel()}</strong></p>
-        <p>Ghi <strong>{recordingLabel()}</strong></p>
+        <p>Ghi <strong>{ghiLabel()}</strong></p>
         <p>Replay <strong>{replayLabel()}</strong></p>
       </section>
+
+      <RecordSection
+        direct={direct()}
+        busy={recordBusy()}
+        name={recordName()}
+        partial={partialDraft()}
+        zero={zeroDraft()}
+        onName={renameDraft}
+        onStart={startRecording}
+        onStop={stopRecording}
+        onDiscard={discardDraft}
+        onRestart={restartDraft}
+        onSave={() => void saveDraft()}
+        nameFieldRef={(el) => (nameField = el)}
+        startButtonRef={(el) => (startButton = el)}
+      />
 
       <Show when={error()}>
         <div class="macro-alert" role="alert">{error()}</div>
@@ -177,8 +263,8 @@ function SidePanel() {
         <Show when={macros().length > 0} fallback={
           <section class="macro-empty">
             <h2>Chưa có macro nào</h2>
-            <p>Hãy ghi một demo thao tác bằng <code>demonstrate</code>; agent có thể lưu nó thành macro.</p>
-            <p>Hoặc bảo agent ghi các thao tác trình duyệt được hỗ trợ, rồi lưu lại các bước đã ghi.</p>
+            <p>Bấm <strong>Ghi macro</strong> ở trên để tự ghi thao tác ngay trong tab đang mở, rồi lưu thành macro.</p>
+            <p>Hoặc bảo agent ghi các thao tác của nó (demonstrate / record-on) khi agent đang làm việc.</p>
             <a class="link" href="https://github.com/nguyendinhquocx/browse" target="_blank" rel="noreferrer">Tài liệu ghi macro</a>
           </section>
         }>
@@ -189,8 +275,18 @@ function SidePanel() {
                   <h2>{macro.name || "Macro chưa đặt tên"}</h2>
                   <span class="macro-count">{macro.steps.length} bước</span>
                 </div>
-                <Show when={macro.incomplete}><p class="macro-warning">Bản ghi chưa hoàn chỉnh: {macro.incomplete?.reasons.join("; ")}</p></Show>
-                <Button variant="neutral" onClick={() => void run(macro)} disabled={!!busyId() || running() || waiting() || interrupted()}>
+                <Show when={macro.incomplete}>
+                  <p class="macro-warning">Bản ghi chưa hoàn chỉnh: {macro.incomplete?.reasons.join("; ")}</p>
+                </Show>
+                <Show when={macro.incomplete}>
+                  <p class="macro-muted">Ghi lại macro để chạy — bản thiếu bước không chạy lại được.</p>
+                </Show>
+                <Button
+                  variant="neutral"
+                  onClick={() => void run(macro)}
+                  disabled={!!busyId() || running() || waiting() || interrupted() || !!macro.incomplete}
+                  title={macro.incomplete ? "Ghi lại macro để chạy" : undefined}
+                >
                   {busyId() === macro.id ? "Đang khởi chạy…" : "Chạy"}
                 </Button>
               </article>
@@ -239,6 +335,111 @@ function SidePanel() {
       </Show>
 
     </main>
+  )
+}
+
+/**
+ * The direct-recording section (SPEC-2026-12-04 UX contract): one Ghi entry, fixed target, Dừng, then the inline
+ * draft. Every state names its next action; raw values never render here.
+ */
+function RecordSection(props: {
+  direct?: DirectState
+  busy: string
+  name: string
+  partial: boolean
+  zero: boolean
+  onName: (name: string) => void
+  onStart: () => void
+  onStop: () => void
+  onDiscard: () => void
+  onRestart: () => void
+  onSave: () => void
+  nameFieldRef: (el: HTMLInputElement) => void
+  startButtonRef: (el: HTMLButtonElement) => void
+}) {
+  const d = () => props.direct
+  const phase = () => d()?.phase ?? "idle"
+  const target = () => d()?.target
+  const draft = () => d()?.draft
+  const busy = (method: string) => props.busy === method
+  const working = () => props.busy !== ""
+  return (
+    <section class="macro-record" aria-label="Ghi macro trực tiếp">
+      <Show when={phase() === "idle" && !draft()}>
+        <div class="macro-record-row">
+          <Button ref={(el: HTMLButtonElement) => props.startButtonRef(el)} variant="neutral" onClick={() => props.onStart()} disabled={working()}>
+            {busy("record.start") ? "Đang bắt đầu…" : "Ghi macro"}
+          </Button>
+          <span class="macro-muted">Ghi thao tác của bạn trên tab đang mở</span>
+        </div>
+      </Show>
+      <Show when={phase() === "starting"}>
+        <p class="macro-progress" role="status">Đang kết nối recorder trên tab{target() ? ` “${target()!.title}”` : ""}…</p>
+        <div class="macro-actions">
+          <Button variant="neutral" onClick={() => props.onStop()} disabled={working()}>Bỏ</Button>
+        </div>
+      </Show>
+      <Show when={phase() === "recording"}>
+        <p class="macro-progress" role="status">Đang ghi · {d()?.stepCount ?? 0} bước{target() ? ` · ${target()!.title}` : ""}</p>
+        <div class="macro-actions">
+          <Button variant="neutral" onClick={() => props.onStop()} disabled={working()}>Dừng</Button>
+          <Button variant="ghost" onClick={() => props.onDiscard()} disabled={working()}>Bỏ bản ghi</Button>
+        </div>
+      </Show>
+      <Show when={phase() === "reconnecting"}>
+        <p class="macro-progress" role="status">Đang nối lại trên cùng tab{target() ? ` “${target()!.title}”` : ""}…</p>
+        <div class="macro-actions">
+          <Button variant="neutral" onClick={() => props.onStop()} disabled={working()}>Dừng</Button>
+        </div>
+      </Show>
+      <Show when={draft()}>
+        {(current) => (
+          <>
+            <Show when={current().state === "interrupted"}>
+              <p class="macro-warning" role="status">
+                Ghi bị gián đoạn{d()?.reason ? `: ${d()?.reason}` : ""} — bản ghi giữ lại phần đã ghi được.
+              </p>
+            </Show>
+            <Show when={current().stepCount === 0}>
+              <p class="macro-progress" role="status">Chưa ghi được bước nào.</p>
+              <div class="macro-actions">
+                <Button variant="neutral" onClick={() => props.onRestart()} disabled={working()}>
+                  {busy("record.restart") ? "Đang bắt đầu…" : "Ghi lại"}
+                </Button>
+                <Button variant="ghost" onClick={() => props.onDiscard()} disabled={working()}>Bỏ bản ghi</Button>
+              </div>
+            </Show>
+            <Show when={current().stepCount > 0}>
+              <label class="macro-record-name" for="macro-draft-name">Tên macro</label>
+              <input
+                id="macro-draft-name"
+                ref={(el) => props.nameFieldRef(el)}
+                value={props.name}
+                onInput={(event) => props.onName(event.currentTarget.value)}
+                placeholder="Ví dụ: Đăng nhập trang công việc"
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") props.onSave()
+                }}
+              />
+              <p class="macro-count">{current().stepCount} bước đã ghi</p>
+              <Show when={current().hasPlainValues}>
+                <p class="macro-warning">Giá trị đã nhập chỉ nằm trên máy trong profile này; sau khi Lưu, agent có quyền Browse trên cùng profile có thể đọc chúng.</p>
+              </Show>
+              <Show when={current().incomplete?.reasons.length}>
+                <p class="macro-warning">Bản ghi thiếu bước: {current().incomplete?.reasons.join("; ")}</p>
+                <p class="macro-muted">Bản thiếu bước không chạy lại được — hãy ghi lại macro.</p>
+              </Show>
+              <div class="macro-actions">
+                <Button variant="neutral" onClick={() => props.onSave()} disabled={working()}>
+                  {busy("record.save") ? "Đang lưu…" : props.partial ? "Lưu bản ghi thiếu bước" : "Lưu macro"}
+                </Button>
+                <Button variant="ghost" onClick={() => props.onDiscard()} disabled={working()}>Bỏ bản ghi</Button>
+              </div>
+            </Show>
+          </>
+        )}
+      </Show>
+    </section>
   )
 }
 

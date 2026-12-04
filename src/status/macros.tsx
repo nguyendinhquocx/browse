@@ -2,6 +2,7 @@ import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid
 import { render } from "solid-js/web"
 import { Button } from "@opencode/ui/button"
 import { macroFromJson, type MacroRecord, type MacroSelector, type MacroStep } from "../agent-relay/protocol"
+import type { DirectState } from "../background/macro-recording"
 import { applyColorScheme, Brand } from "./ui"
 import "./pages.css"
 import "./macros.css"
@@ -10,7 +11,7 @@ const MAX_IMPORT_BYTES = 1_048_576
 const EXPORT_SCHEMA_VERSION = 1
 
 type StepDraft = { selector?: string; value?: string }
-type UiStatus = { relay?: string; recording?: { state: string; stepCount: number }; replay?: { macroId?: string; status?: string; stepIndex?: number; total?: number; reason?: string } }
+type UiStatus = { relay?: string; recording?: { state: string; stepCount: number }; replay?: { macroId?: string; status?: string; stepIndex?: number; total?: number; reason?: string }; direct?: DirectState }
 
 async function request<T>(method: string, params?: Record<string, unknown>): Promise<T> {
   const result = await chrome.runtime.sendMessage({ action: "macro.ui", method, params })
@@ -220,6 +221,15 @@ function MacrosPage() {
     }
   })
   const macroList = () => macros()
+  // The Ghi summary describes the owner's direct recorder; an active agent recording takes the row instead.
+  const ghiSummary = () => {
+    if (status().recording?.state === "active") return "Agent đang ghi"
+    const d = status().direct
+    if (d?.phase === "recording" || d?.phase === "reconnecting") return `Đang ghi · ${d.stepCount} bước`
+    if (d?.phase === "starting") return "Đang bắt đầu"
+    if (d?.draft) return "Chờ xử lý bản ghi"
+    return "Rảnh"
+  }
 
   return (
     <main class="macro-app macro-manager">
@@ -232,7 +242,7 @@ function MacrosPage() {
         <Button variant="neutral" onClick={exportMacros} disabled={macros().length === 0}>Xuất JSON</Button>
         <Button variant="neutral" onClick={() => fileInput.click()}>Nhập JSON</Button>
         <input ref={fileInput} class="sr-only" type="file" accept="application/json,.json" aria-label="Chọn file JSON macro" onChange={(event) => void importMacros(event.currentTarget.files?.[0])} />
-        <span class="macro-status-summary">Relay: {status().relay === "connected" ? "Đã kết nối" : "Đã ngắt kết nối"} · Ghi: {status().recording?.state === "active" ? `Đang ghi ${status().recording?.stepCount ?? 0} bước` : status().recording?.state === "lost" ? "Mất phiên" : status().recording?.state === "unknown" ? "Không khả dụng" : status().recording ? "Rảnh" : "Đang kiểm tra"}</span>
+        <span class="macro-status-summary">Relay: {status().relay === "connected" ? "Đã kết nối" : "Đã ngắt kết nối"} · Ghi: {ghiSummary()}</span>
       </div>
       <Show when={status().replay?.status === "interrupted"}><p class="macro-warning" role="status">Replay đang bị gián đoạn. Bấm Dừng trong Side Panel trước khi chạy macro khác.</p></Show>
       <Show when={error()}><div class="macro-alert" role="alert">{error()}</div></Show>
@@ -249,11 +259,18 @@ function MacrosPage() {
                     <p class="macro-count">{macro.steps.length} bước · Tạo lúc {new Date(macro.createdAt).toLocaleString()}</p>
                   </div>
                   <div class="macro-manager-buttons">
-                    <Button variant="neutral" onClick={() => void run(macro)} disabled={busy() || status().replay?.status === "running" || status().replay?.status === "waiting-input" || status().replay?.status === "interrupted"}>Chạy</Button>
+                    <Button
+                      variant="neutral"
+                      onClick={() => void run(macro)}
+                      disabled={busy() || status().replay?.status === "running" || status().replay?.status === "waiting-input" || status().replay?.status === "interrupted" || !!macro.incomplete}
+                      title={macro.incomplete ? "Ghi lại macro để chạy" : undefined}
+                    >Chạy</Button>
                     <Button variant="danger" onClick={() => void remove(macro)}>Xoá</Button>
                   </div>
                 </div>
-                <Show when={macro.incomplete}><p class="macro-warning">Bản ghi chưa hoàn chỉnh: {macro.incomplete?.reasons.join("; ")}</p></Show>
+                <Show when={macro.incomplete}>
+                  <p class="macro-warning">Bản ghi chưa hoàn chỉnh: {macro.incomplete?.reasons.join("; ")} — bản thiếu bước không chạy lại được, hãy ghi lại macro.</p>
+                </Show>
                 <details open={macroIsDeepLinked(macro)} onToggle={(event) => { if (event.currentTarget.open) selectMacro(macro) }}>
                   <summary>Xem các bước</summary>
                   <div class="macro-step-editor">

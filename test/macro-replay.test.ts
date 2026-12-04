@@ -2,6 +2,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test"
 import { installChrome } from "./chrome-stub"
 import { macroSchemaVersion } from "../src/agent-relay/protocol"
 import { MacroStore } from "../src/background/macro-store"
+import { MacroActivity } from "../src/background/macro-activity"
 
 // Task 4 (SPEC-2026-12-02): the replay engine's state machine. The content runner is a stub reply on
 // chrome.tabs.sendMessage, storage is the shared chrome-stub (with a hook that can refuse chosen writes), and
@@ -69,6 +70,9 @@ const replayTab = () => [...stub.state.tabs.values()].at(-1)!
 
 const reset = async () => {
   await stub.chrome.storage.local.remove(["macroStore", "macroRunState", "macroRecordStatus"])
+  // The worker opens recovery-pending; these tests exercise the engine after startup hydration, so open the gate
+  // the way index.ts would once the draft/marker/relay state is hydrated.
+  MacroActivity.finishRecovery()
   runnerReply = undefined
   refuseWrite = undefined
   dispatched.length = 0

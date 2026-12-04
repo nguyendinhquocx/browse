@@ -164,6 +164,44 @@
   gap: 10px;
 }
 
+/* [browse-direct-recording] The Ghi → Đang ghi → draft section above the macro list. */
+.macro-record {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--v2-border-border-muted);
+  border-radius: 8px;
+  background: var(--v2-background-bg-layer-01);
+}
+.macro-record-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.macro-record-name {
+  color: var(--v2-text-text-muted);
+  font-size: 12px;
+}
+.macro-record input {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--v2-border-border-base);
+  border-radius: 6px;
+  color: var(--v2-text-text-base);
+  background: var(--v2-background-bg-deep);
+  font: inherit;
+}
+.macro-record input:focus-visible {
+  outline: 2px solid var(--v2-border-border-focus);
+  outline-offset: 2px;
+}
+.macro-record .macro-actions {
+  flex-wrap: wrap;
+}
+
 .macro-step-editor {
   margin-top: 12px;
   padding: 12px;
