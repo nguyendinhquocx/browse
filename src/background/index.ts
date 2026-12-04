@@ -8,6 +8,8 @@ import { TabCleanup } from "./tab-cleanup"
 import { isJsonObject, macroRunActionFromJson } from "../agent-relay/protocol"
 import { MacroReplay } from "./macro-replay"
 import { MacroStore } from "./macro-store"
+import { MacroRecording } from "./macro-recording"
+import { MacroActivity } from "./macro-activity"
 
 // Neutral by default; amber while an agent runs, blue while it waits for the user.
 const BADGE_COLORS: Record<string, string> = { default: "#3b3b3b", RUN: "#b45309", WAIT: "#2563eb" }
@@ -19,6 +21,15 @@ const agents = createAgentRelay({
   changed: (state) => broadcast({ type: "agents", state }),
   badgesChanged: () => void updateBadges(),
 })
+// The direct recorder needs the lend queue's judgment (a lent tab can't start recording) and moves the REC badge.
+MacroRecording.setDeps({ isLent: (tabId) => agents.isLent(tabId), badgesChanged: () => void updateBadges() })
+MacroRecording.watchTargets()
+// [browse-direct-recording] Recovery gate: the worker opens `recovery-pending` and stays there until the recording
+// draft/session marker and the relay's stored state have hydrated — nothing arms a capture or a replay on a stale
+// guess. MacroReplay's own marker recovery already runs under `duringRecovery` claims.
+void Promise.all([MacroRecording.recover().catch(() => undefined), agents.ready.catch(() => undefined)]).then(() =>
+  MacroActivity.finishRecovery(),
+)
 
 declare const __OPENCODE_BROWSER_TEST_HOOKS__: boolean
 // Test builds only (OPENCODE_BROWSER_TEST_HOOKS=1 when building): the stress harness clicks the toolbar button through
@@ -53,6 +64,10 @@ chrome.runtime.onConnect.addListener((port) => {
 
 // Content scripts (page status, handoffs) talk to the relay link; extension pages ask it for diagnostics.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // [browse-direct-recording] Recorder messages come from the injected content script; every envelope field is
+  // validated inside (sender id, session tab, session id, sequence), so this route stays first and narrow.
+  if (isJsonObject(message) && message.action === "macro.record")
+    return MacroRecording.onRecorderMessage(message, sender, sendResponse)
   const relay = agents.runtimeMessage(message, sender, sendResponse)
   if (relay !== undefined) return relay
   const page = sender.id === chrome.runtime.id && sender.url?.startsWith(`chrome-extension://${chrome.runtime.id}/`)
@@ -135,12 +150,35 @@ async function macroUi(message: unknown): Promise<unknown> {
     case "status": {
       // Live answer first (the Side Panel polls this); the remembered value covers a relay that is offline or too
       // slow, so the panel shows "unavailable" instead of pretending to know. Progress runs beside the probe — an
-      // older relay without the macros.status answer must not stall the replay badge by its probe timeout.
-      const [recording, replay] = await Promise.all([
+      // older relay without the macros.status answer must not stall the replay badge by its probe timeout. The
+      // direct-recording state rides along: one poll drives both the agent and the owner recorder rows.
+      const [recording, replay, direct] = await Promise.all([
         agents.queryRecordStatus().then((live) => live ?? MacroStore.readRecordStatus()),
         MacroReplay.progress(),
+        MacroRecording.status(),
       ])
-      return { relay: agents.state().status, recording, replay }
+      return { relay: agents.state().status, recording, replay, direct }
+    }
+    // [browse-direct-recording] The owner's own recording flow: Start → capture → Stop → draft → Save/Discard.
+    case "record.start": {
+      if (params.windowId !== undefined && typeof params.windowId !== "number") throw new Error("windowId is invalid")
+      return { direct: await MacroRecording.start(params.windowId !== undefined ? { windowId: params.windowId } : {}) }
+    }
+    case "record.stop":
+      return { direct: await MacroRecording.stop() }
+    case "record.discard":
+      return { direct: await MacroRecording.discard() }
+    case "record.save": {
+      if (typeof params.name !== "string") throw new Error("name is required")
+      return await MacroRecording.save({ name: params.name })
+    }
+    case "record.rename": {
+      if (typeof params.name !== "string") throw new Error("name is required")
+      return { direct: await MacroRecording.rename({ name: params.name }) }
+    }
+    case "record.restart": {
+      if (params.windowId !== undefined && typeof params.windowId !== "number") throw new Error("windowId is invalid")
+      return { direct: await MacroRecording.restart(params.windowId !== undefined ? { windowId: params.windowId } : {}) }
     }
     case "save-all": {
       if (!Array.isArray(params.macros)) throw new Error("macros must be an array")
@@ -198,13 +236,22 @@ chrome.tabs.onUpdated.addListener((_tabId, change, tab) => {
 void chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.default })
 void chrome.action.setBadgeTextColor?.({ color: "#ffffff" })
 
-/** The toolbar badge shows the agents' state for a tab they use: ON, RUN while one works, WAIT for the user. */
+/** The toolbar badge shows the agents' state for a tab they use: ON, RUN while one works, WAIT for the user.
+ * [browse-direct-recording] The direct-recording target shows a red REC badge instead — capture must not be silent. */
 async function updateBadges(tabs?: chrome.tabs.Tab[]) {
   const targets = tabs ?? (await chrome.tabs.query({}))
+  const recording = MacroActivity.directRecordingTarget()
   await Promise.all(
     targets.map(async (tab) => {
       if (tab.id === undefined) return
+      const recHere = recording?.tabId === tab.id
       const badge = agents.badge(tab.id)
+      if (recHere) {
+        await chrome.action.setBadgeText({ tabId: tab.id, text: "REC" }).catch(() => undefined)
+        await chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: "#dc2626" }).catch(() => undefined)
+        await chrome.action.setTitle({ tabId: tab.id, title: "Browse đang ghi macro trực tiếp trên tab này" }).catch(() => undefined)
+        return
+      }
       await chrome.action.setBadgeText({ tabId: tab.id, text: badge?.text ?? "" }).catch(() => undefined)
       await chrome.action
         .setBadgeBackgroundColor({ tabId: tab.id, color: BADGE_COLORS[badge?.text ?? ""] ?? BADGE_COLORS.default })

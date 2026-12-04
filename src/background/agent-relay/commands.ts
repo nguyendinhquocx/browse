@@ -83,6 +83,8 @@ export function createRelayCommands(deps: {
   readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
   /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
   readonly consumeCanceledUngroup: (tabId: number) => boolean
+  /** Why agents may not touch this tab right now (direct recording owns it), or undefined. */
+  readonly macroTabBlocked?: (tabId: number) => string | undefined
 }) {
   /** Each tab's page status deliveries, in order (see deliverPageStatus). */
   const pageDeliveries = new Map<number, Promise<void>>()
@@ -393,6 +395,17 @@ export function createRelayCommands(deps: {
       }
     })()
     if (!command) return
+    // [browse-direct-recording] The direct-recording target is closed to agents: any command aimed at it is
+    // rejected up front, before its handler touches the tab.
+    const commandTab = typeof command.params?.tabId === "number" ? command.params.tabId : undefined
+    if (commandTab !== undefined) {
+      const blocked = deps.macroTabBlocked?.(commandTab)
+      if (blocked) {
+        deps.log.add("command.macroBlocked", { method: command.method, tabId: commandTab, reason: blocked })
+        current.send(JSON.stringify({ id: command.id, error: `Tab này đang được ghi macro trực tiếp nên agent không dùng được (${blocked})` }))
+        return
+      }
+    }
     const begin = performance.now()
     const reply = await run(command, current).then(
       (result) => ({ id: command.id, result }),

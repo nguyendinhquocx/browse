@@ -54,6 +54,7 @@ const PROBE_TIMEOUT_MS = 3_000
 import { installPopupAdoption } from "./agent-relay/popups"
 import { macroRecordStatusFromJson, type MacroRecordStatus } from "../agent-relay/protocol"
 import { MacroStore, recordState } from "./macro-store"
+import { MacroActivity } from "./macro-activity"
 import { DebuggerHub } from "./debugger-hub"
 import { DebuggingBarNotice } from "./debugging-bar-notice"
 import { HandoffNotice } from "./handoff-notice"
@@ -429,6 +430,7 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
     badgesChanged: input.badgesChanged,
     forget,
     reload,
+    macroTabBlocked: (tabId) => MacroActivity.tabBlockedReason(tabId),
     setRelayInfo: (info) => {
       overrides = info.overrides
       autoUpdate = info.autoUpdate
@@ -707,6 +709,9 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
 
   return {
     state: snapshot,
+    /** Resolved once this worker's stored state (queued clicks, tracked tabs) has loaded; the macro recovery gate
+     * waits for it too, so a direct Start can't race an un-hydrated lend queue. */
+    ready: restored,
     /** [browse-macro] Asks the live relay about its record session; also remembered in the macro store. */
     queryRecordStatus,
     /** The toolbar badge for a tab: a click waiting for the relay says so until it goes, or is taken back. */
@@ -721,9 +726,18 @@ export function createAgentRelay(input: { changed: (state: AgentRelayState) => v
       log.add("attach.requested", { tabId, connected: !!open() })
       // Wait for the queue a previous worker left: a click on a tab it holds is the user's second one.
       await restored
-      // A lend makes the tab the user's again; do that before the relay answers the click with `tabs.ungroup`, which
-      // must leave a lent tab open. A take-back (the tab is already an agent tab, or a queued lend) keeps tracking.
+      // [browse-direct-recording] A tab the user is recording their own macro on is closed to agents: the lend is
+      // refused here (the agent session stays untouched) and the user hears why, once, from the notification.
       const lending = !relayTabs.has(tabId) && !pendingAttach.has(tabId)
+      if (lending) {
+        const macroBlocked = MacroActivity.tabBlockedReason(tabId)
+        if (macroBlocked) {
+          log.add("attach.macroBlocked", { tabId, reason: macroBlocked })
+          await lendTab(tabId) // the click itself keeps the tab out of idle cleanup, like any lend click
+          await ToolbarNotice.failed(tabId, macroBlocked)
+          return
+        }
+      }
       // A click that reaches the relay always goes through: the relay may still hold the tab as an agent's after Chrome
       // dropped its debugger (a navigation to chrome://, say), and the button must stay able to stop that agent. The
       // attach reply then says why the tab couldn't be lent.

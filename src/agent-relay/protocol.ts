@@ -201,6 +201,14 @@ function validateMacroStep(value: unknown, index: number): asserts value is Json
   }
 }
 
+/** Validates one recorded step in isolation (the direct-recording worker checks every capture before appending);
+ * throws with the field that failed. */
+export function macroStepFromJson(value: unknown): MacroStep {
+  if (!isJsonObject(value)) throw new Error("Invalid macro step: not an object")
+  validateMacroStep(value, 0)
+  return value as unknown as MacroStep
+}
+
 export type MacroRecord = {
   readonly schemaVersion: typeof macroSchemaVersion
   readonly id: string

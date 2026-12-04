@@ -32,10 +32,38 @@ const macroRunnerBuild = (mode: string): Plugin => ({
   },
 })
 
+// [browse-direct-recording] The capture recorder builds the same way: a standalone IIFE the background injects
+// into the target tab only after the user presses Ghi — there is no static content_scripts entry for it.
+const macroRecorderBuild = (mode: string): Plugin => ({
+  name: "opencode-browser-content-macro-recorder",
+  apply: "build",
+  async closeBundle() {
+    await viteBuild({
+      mode,
+      root: fileURLToPath(new URL(".", import.meta.url)),
+      configFile: false,
+      publicDir: false,
+      build: {
+        outDir: "dist",
+        emptyOutDir: false,
+        target: "chrome130",
+        minify: mode !== "development",
+        sourcemap: mode === "development" ? "inline" : false,
+        lib: {
+          entry: fileURLToPath(new URL("./src/content/macro-recorder.ts", import.meta.url)),
+          formats: ["iife"],
+          name: "opencodeBrowserMacroRecorder",
+          fileName: () => "content-recorder.js",
+        },
+      },
+    })
+  },
+})
+
 export default defineConfig(({ mode }) => ({
   root: fileURLToPath(new URL(".", import.meta.url)),
   publicDir: false,
-  plugins: [macroRunnerBuild(mode)],
+  plugins: [macroRunnerBuild(mode), macroRecorderBuild(mode)],
   build: {
     outDir: "dist",
     emptyOutDir: false,

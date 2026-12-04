@@ -1,6 +1,7 @@
 export * as MacroReplay from "./macro-replay"
 import { isJsonObject, macroUrlMatches, type JsonObject, type MacroRecord, type MacroStep } from "../agent-relay/protocol"
 import { MacroStore } from "./macro-store"
+import { MacroActivity } from "./macro-activity"
 import { sleep, text, TIMED_OUT, withTimeout } from "./agent-relay/wire"
 
 // [browse-macro] The replay engine (SPEC-2026-12-02, Task 4). Runs a saved macro in a fresh tab, one step at a
@@ -87,8 +88,15 @@ async function readState(): Promise<RunState | undefined> {
 type Session = { aborted: boolean }
 let active: { runId: string; session: Session } | undefined
 
-function beginSession(runId: string): Session {
+/**
+ * Takes this run's identity AND the global macro lease synchronously, before any await: a direct recording (or a
+ * racing second Run) that picks the same moment loses here with a reason, never as a half-started replay. The
+ * lease is released when the session ends (`endOwnSession`) — an interrupted run keeps nothing running, so it no
+ * longer blocks a direct Start; `waiting-input` does keep it (the replay is still the active automation).
+ */
+function beginSession(runId: string, options: { duringRecovery?: boolean; lease?: boolean } = {}): Session {
   if (active) throw new Error(`Đang có replay macro chạy ở đây rồi (${active.runId})`)
+  if (options.lease !== false) MacroActivity.reserveGlobal("macro-replay", { duringRecovery: options.duringRecovery })
   // Set synchronously, before any await: two racing callers must not both pass this line.
   const session: Session = { aborted: false }
   active = { runId, session }
@@ -97,7 +105,10 @@ function beginSession(runId: string): Session {
 
 /** Ends this caller's own session only — a racing caller that lost `beginSession` must not end the winner's. */
 function endOwnSession(session: Session) {
-  if (active?.session === session) active = undefined
+  if (active?.session === session) {
+    active = undefined
+    MacroActivity.releaseGlobal("macro-replay")
+  }
 }
 
 function sessionOf(runId: string): Session | undefined {
@@ -529,7 +540,7 @@ export async function dismiss(runId: string): Promise<JsonObject> {
   const state = await readState()
   if (!state || state.runId !== runId || (state.status !== "complete" && state.status !== "failed"))
     throw new Error("Chỉ có thể đóng kết quả replay đã kết thúc")
-  const session = beginSession(state.runId)
+  const session = beginSession(state.runId, { lease: false })
   try {
     const current = await readState()
     if (!current || current.runId !== runId || (current.status !== "complete" && current.status !== "failed"))
@@ -566,7 +577,7 @@ export async function progress(): Promise<JsonObject> {
 export async function recover(): Promise<void> {
   const state = await readState()
   if (!state || state.status !== "running" || active) return
-  const session = beginSession(state.runId)
+  const session = beginSession(state.runId, { duringRecovery: true })
   try {
     const macro = await MacroStore.get(state.macroId)
     if (!macro) {
