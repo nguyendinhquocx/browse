@@ -4,7 +4,7 @@ Copy these into the developer dashboard. The release workflow uploads `browse-ex
 
 ## Store listing
 
-**Name:** browse
+**Name:** Browse
 
 **Summary (132 chars max):**
 Let your coding agent use your real browser: open and drive tabs, take screenshots, and hand logins back to you.

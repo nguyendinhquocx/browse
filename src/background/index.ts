@@ -207,7 +207,7 @@ async function updateBadges(tabs?: chrome.tabs.Tab[]) {
         .setBadgeBackgroundColor({ tabId: tab.id, color: BADGE_COLORS[badge?.text ?? ""] ?? BADGE_COLORS.default })
         .catch(() => undefined)
       await chrome.action
-        .setTitle({ tabId: tab.id, title: badge?.title ?? "OpenCode Browse · Click to let agents use this tab" })
+        .setTitle({ tabId: tab.id, title: badge?.title ?? "Browse · click to toggle the side panel; right-click to lend this tab" })
         .catch(() => undefined)
     }),
   )

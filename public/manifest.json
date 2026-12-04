@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "OpenCode Browse",
+  "name": "Browse",
   "description": "Lets your coding agent use your real browser: open and drive tabs, take screenshots, and hand logins back to you.",
   "version": "0.1.7",
   "minimum_chrome_version": "125",
@@ -12,7 +12,7 @@
     "128": "icons/icon-128.png"
   },
   "action": {
-    "default_title": "browse — click to toggle the side panel; right-click to lend this tab to agents",
+    "default_title": "Browse — click to toggle the side panel; right-click to lend this tab to agents",
     "default_icon": {
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png"
