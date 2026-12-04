@@ -39,6 +39,7 @@ Date: 2026-12-04
 - D7: Unpaired/untrusted/incompatible khi click mục lend → replicate guard cũ (mở onboarding) trong menu handler, giữ đúng UX trước đây của click-to-lend.
 - D8: **Tooltip/badge/notification giữ tiếng Anh** (không thuộc 3 surface owner yêu cầu; test pin `queuedBadge`; tránh dịch nửa vời) — backlog riêng. `default_title` manifest giữ English, chỉ đổi text mô tả hành vi mới. Notification fallback panel đổi text để không nhắc đúng tên menu item vi.
 - D9 (UAT follow-up): Kết quả replay `complete`/`failed` có nút × để đóng khỏi Side Panel; đóng chỉ xoá marker kết quả, không đóng replay tab. Run `running`/`waiting-input`/`interrupted` không được dismiss — giữ Stop/Continue và fail-safe.
+- D10 (UAT follow-up): Side Panel không render `replay` progress khi `{ idle: true }`; chuẩn hoá trước khi publish state để trạng thái rảnh không nháy thành một card rỗng mỗi chu kỳ poll.
 - D5: Vẫn fork local, không push/release public.
 
 ## Approach
@@ -95,6 +96,7 @@ Date: 2026-12-04
 - R8 — Tooltip/badge/notification English (D8): hover icon vẫn English; owner muốn vi sau này làm riêng (phải cập nhật test pin `toolbar-queue`).
 - R9 — Menu title global per-extension, không per-tab; drift có thể sống qua browser restart — cosmetic, tự sửa lần click sau.
 - R10 — Replay result marker vốn được giữ qua panel/service-worker reload để phục hồi trạng thái; nếu không có dismiss sẽ để kết quả terminal nằm dai trong panel. Thêm dismiss chỉ cho complete/failed; không đụng tab và không cho ẩn running/waiting-input/interrupted.
+- R11 — `MacroReplay.progress()` trả object `{ idle: true }`; object truthy nên phải chuyển thành `undefined` trước khi render, nếu không Solid sẽ lóe card rỗng theo poll.
 
 ## Verify
 
@@ -106,6 +108,7 @@ Date: 2026-12-04
   4. Đọc 3 surface: tiếng Việt tự nhiên, không chữ dư tiếng Anh (trừ terms giữ và text sinh từ CLI — R7), không lỗi dấu.
   5. Run macro Kaneo daily vẫn pass (regression flow cũ).
   6. Khi replay Complete hoặc Failed, nút × đóng kết quả và nó không xuất hiện lại khi mở panel; replay tab vẫn mở. Running/Waiting/Interrupted không có nút ×. Với interrupted, phải bấm Dừng để giữ fail-safe và giải phóng replay.
+  7. Khi không có replay, panel giữ nguyên trạng thái Rảnh qua nhiều chu kỳ poll; không hiện chớp card "Chạy lại macro".
 
 ## Out of scope
 

@@ -3,6 +3,7 @@ import { render } from "solid-js/web"
 import { Button } from "@opencode/ui/button"
 import { macroFromJson, type MacroRecord, type MacroRecordStatus } from "../agent-relay/protocol"
 import { applyColorScheme, createRelay } from "./ui"
+import { visibleReplay } from "./replay-state"
 import "./pages.css"
 import "./macros.css"
 
@@ -58,12 +59,9 @@ function SidePanel() {
     refreshing.current = true
     try {
       const next = await request<MacroStatus>("status")
-      setStatus(next)
-      const progress = await request<Replay>("run", { action: "progress" })
-      setStatus((current) => ({
-        ...current,
-        replay: progress?.idle || progress?.runId === dismissedRunId() ? undefined : progress,
-      }))
+      // `status` already includes progress. Normalize idle before publishing it to Solid: otherwise the transient
+      // `{ idle: true }` object is truthy and briefly renders an empty replay card on every poll.
+      setStatus({ ...next, replay: visibleReplay(next.replay, dismissedRunId()) })
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
