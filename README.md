@@ -266,7 +266,10 @@ extension from your browser to finish.
   these with the `settings` tool when you ask them to.
 - **Labs** (under **labs** on the options page, each off until you turn it on): experimental features. **Save pages
   as PDF** gives agents the `pdf` tool and `page.pdf()` in `execute`. Restart your agent after turning one on so it
-  sees the new tool. Labs features only work in browsers that have the browse extension.
+  sees the new tool. **Name this browser after its profile**: with no name set for it, a browser on the relay's
+  computer is called by its profile, like `Chrome – Work` (id `chrome-work`), instead of `Chrome on <computer>`; a
+  profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. Labs
+  features only work in browsers that have the browse extension.
 
 ## Tools
 
@@ -277,7 +280,7 @@ OpenCode, which composes tools in code mode, gets the plain tools. Every other M
 | Tool | What it does |
 | --- | --- |
 | `navigate` | Open a page: without `tab`, in a new background tab whose id it returns |
-| `snapshot` | A compact outline of the page with refs (`e12`) for the other tools, iframes included; scopes to the page's main area when there's exactly one and says what it left out |
+| `snapshot` | A compact outline of the page with refs (`e12`) for the other tools, iframes included; scopes to the page's main area when there's exactly one and says what it left out, including how many blocks of visible plain text have no line |
 | `click`, `fill`, `type`, `press`, `select`, `hover`, `drag`, `scroll` | Act on a ref, selector or point, with human-like input |
 | `wait_for`, `dialog`, `upload`, `eval` | Wait for text, a URL or an element; answer dialogs; set files on an input or a button that opens the file chooser; run JavaScript in the page |
 | `screenshot`, `screenshot_diff` | The viewport, full page, an element or a rectangle; compare with a baseline |

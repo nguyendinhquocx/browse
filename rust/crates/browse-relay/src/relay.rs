@@ -58,6 +58,9 @@ pub struct ExtensionTab {
     pub protected_frames: HashSet<String>,
     /// Chrome won't let the debugger into the tab ("Cannot attach to this target": a blocked load's error page).
     pub unattachable: bool,
+    /// Chrome detached the debugger while the tab was waiting on a handoff (e.g. a password manager passkey prompt);
+    /// reattach is deferred until the handoff finishes so the user's UI isn't evicted.
+    pub detached_during_handoff: bool,
     /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
     pub child_frames: HashSet<String>,
     /// The one CDP handle tools get for this attachment.
@@ -76,6 +79,7 @@ impl ExtensionTab {
             protected_ui: false,
             protected_frames: HashSet::new(),
             unattachable: false,
+            detached_during_handoff: false,
             child_frames: HashSet::new(),
             cdp,
             idle_epoch: 0,
@@ -794,6 +798,8 @@ pub struct Relay {
     pub firefox: Option<crate::firefox::Discovery>,
     /// The Chrome-family browsers here with browse enabled, to name a browser that only says it is Chrome.
     pub installed: Option<InstalledBrowsers>,
+    /// The name of the local browser profile a browse key belongs to (the Labs "profile names" feature).
+    pub profile_names: Option<ProfileNames>,
     /// When the relay last tried to attach the recorded Firefox profiles.
     pub(crate) auto_attached: Mutex<Option<Instant>>,
     /// Driver keys of recorded profiles whose WebDriver BiDi session another client holds.
@@ -812,11 +818,17 @@ pub struct RelayConfig {
     pub firefox: Option<crate::firefox::Discovery>,
     /// The Chrome-family browsers here with browse enabled; None looks nowhere.
     pub installed: Option<InstalledBrowsers>,
+    /// Looks up the name of the local profile a browse key belongs to; None looks nowhere.
+    pub profile_names: Option<ProfileNames>,
 }
 
 /// Names of the Chrome-family browsers on this computer with a profile that has browse enabled ("Google Chrome",
 /// "Helium"), from the `browse` binary's browser list.
 pub type InstalledBrowsers = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// The name of the Chrome-family profile on this computer whose browse extension holds the hello's `profileId`, as
+/// the browser shows it ("Work"), from the `browse` binary's browser list.
+pub type ProfileNames = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The idle close setting's 10 minute default (src/shared/protocol.ts DEFAULT_IDLE_MINUTES): the idle time for tabs
 /// no browser setting covers.
@@ -888,6 +900,7 @@ impl Relay {
             finished: AtomicBool::new(false),
             firefox: config.firefox,
             installed: config.installed,
+            profile_names: config.profile_names,
             auto_attached: Mutex::new(None),
             firefox_busy: Mutex::new(Vec::new()),
         }))
