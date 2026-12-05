@@ -1,8 +1,11 @@
 // Plain-word lines both pages show: the connection's status (settings) and what a Connect to a relay led to. Text in
 // backticks shows as code.
 import { cliUpdateCommand, type AgentRelayState, type CliUpdateNotice, type ToStatusPage } from "../shared/protocol"
-import { unpackedReloadAdvice } from "../agent-relay/protocol"
 import { installCommand } from "./install"
+
+/** UI-facing advice for updating an unpacked build. The protocol constant of the same advice stays English: it's
+ * parity-pinned with the Rust relay (`UNPACKED_RELOAD_ADVICE`), which composes agent-facing messages from it. */
+export const unpackedReloadHint = "Reload browse ở trang tiện ích của trình duyệt (↻)."
 
 export type RelayResult = Extract<ToStatusPage, { type: "relay.result" }>
 
@@ -50,7 +53,7 @@ export function describeStatus(state: AgentRelayState, unpacked: boolean) {
     return `Extension này mới hơn browse CLI trên máy này. Cập nhật CLI: chạy \`${state.autoUpdate ? cliUpdateCommand(state.autoUpdate) : installCommand}\` (bật tự động cập nhật thì nó tự bắt kịp trong vòng một ngày), rồi bấm Kết nối lại.`
   if (state.status === "incompatible" && state.skew === "update-extension")
     return state.unpacked || unpacked
-      ? unpackedReloadAdvice
+      ? unpackedReloadHint
       : "Extension này cũ hơn browse CLI trên máy này. Chrome sẽ tự cập nhật trong vài giờ; muốn cập nhật ngay, mở chrome://extensions, bật Developer mode rồi bấm Update."
   if (state.status === "incompatible") return "Extension này và CLI đang cài không khớp nhau. Chạy lại lệnh cài đặt, rồi bấm Kết nối lại."
   if (state.status === "unpaired")

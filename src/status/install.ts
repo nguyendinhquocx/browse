@@ -14,10 +14,10 @@ export type InstallMethod = {
   title: string
 }
 
-const TERMINAL = "Run this in your terminal"
+const TERMINAL = "Chạy lệnh này trong terminal"
 
 const curl: InstallMethod = { id: "curl", label: "curl", command: SHELL, title: TERMINAL }
-const powershell: InstallMethod = { id: "powershell", label: "PowerShell", command: POWERSHELL, title: "Run this in PowerShell" }
+const powershell: InstallMethod = { id: "powershell", label: "PowerShell", command: POWERSHELL, title: "Chạy lệnh này trong PowerShell" }
 const npm: InstallMethod = { id: "npm", label: "npm", command: NPM, title: TERMINAL }
 const remoteCurl: InstallMethod = { ...curl, command: `${SHELL} -s -- --remote` }
 const remoteNpm: InstallMethod = { ...npm, command: `${NPM} --remote` }

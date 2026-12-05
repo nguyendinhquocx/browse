@@ -10,10 +10,10 @@ import { Icon } from "@opencode/ui/icon"
 import { IconButton } from "@opencode/ui/icon-button"
 import { Menu } from "@opencode/ui/menu"
 import { TextInput } from "@opencode/ui/text-input"
-import { relayPorts, unpackedExtensionId, unpackedReloadAdvice } from "../agent-relay/protocol"
+import { relayPorts, unpackedExtensionId } from "../agent-relay/protocol"
 import { probeRelayPort, type RelayProbe } from "../agent-relay/probe"
 import { cliUpdateCommand, cliUpdateNotice } from "../shared/protocol"
-import { cliUpdateText } from "./describe"
+import { cliUpdateText, unpackedReloadHint } from "./describe"
 import { firstRunStep, shouldProbe, type FirstRunStep } from "./first-run"
 import { pairingLink } from "./pairing-link"
 import { TRY_PROMPT, checklist } from "./checklist"
@@ -78,7 +78,7 @@ function Onboarding() {
           code: fragmentCode,
           ...(fragmentPort !== undefined ? { port: fragmentPort } : {}),
         })
-      else setLinkNote("Already paired with the relay; the pairing link from install was ignored.")
+      else setLinkNote("Đã ghép nối với relay trước đó nên liên kết ghép nối từ bản cài đặt bị bỏ qua.")
       fragmentCode = undefined
     }
     if (shouldProbe(state)) void probeRelay()
@@ -86,7 +86,7 @@ function Onboarding() {
   relay.onMessage((message) => {
     if (message?.type !== "pairing.link.result") return
     if (message.ok) setPairedBy("link")
-    else setLinkNote("Already paired with the relay; the pairing link from install was ignored.")
+    else setLinkNote("Đã ghép nối với relay trước đó nên liên kết ghép nối từ bản cài đặt bị bỏ qua.")
   })
 
   /**
@@ -125,14 +125,14 @@ function Onboarding() {
   const tryIt = (number: number) => (
     <Step
       number={number}
-      title="Try it"
+      title="Thử luôn"
       done={list().tryIt === "done"}
-      description={list().tryIt === "done" ? "Your agent opened a tab. browse works." : "Ask your agent something like:"}
+      description={list().tryIt === "done" ? "Agent của bạn đã mở một tab. browse chạy rồi." : "Hỏi agent của bạn đại kiểu như:"}
     >
       <Show when={list().tryIt !== "done"}>
-        <Command text={TRY_PROMPT} label="Copy prompt" />
+        <Command text={TRY_PROMPT} label="Sao chép prompt" />
         <Show when={connected()}>
-          <Waiting>Watching for your agent's first tab…</Waiting>
+          <Waiting>Đang chờ tab đầu tiên mà agent của bạn mở…</Waiting>
         </Show>
       </Show>
     </Step>
@@ -141,15 +141,15 @@ function Onboarding() {
   const installStep = (how: How) => (
     <Step
       number={1}
-      title={how === "agent" ? "Paste this into your agent" : method().title}
+      title={how === "agent" ? "Dán đoạn này vào agent của bạn" : method().title}
       done={connected()}
       description={
         connected() ? (
           <AgentDone relay={relay} pairedBy={pairedBy()} />
         ) : how === "agent" ? (
-          "OpenCode, Claude Code, Codex, Cursor or any agent that can run commands. It installs browse, adds it to itself and connects to this browser."
+          "OpenCode, Claude Code, Codex, Cursor hoặc bất kỳ agent nào chạy được lệnh. Nó cài browse, tự thêm browse vào rồi kết nối tới trình duyệt này."
         ) : (
-          "Downloads browse, adds it to the agents it finds on this computer and connects to this browser."
+          "Tải browse về, thêm vào các agent tìm thấy trên máy này và kết nối tới trình duyệt này."
         )
       }
     >
@@ -159,11 +159,11 @@ function Onboarding() {
           step={step()}
           command={
             how === "agent" ? (
-              <Command text={AGENT_PROMPT} label="Copy prompt" />
+              <Command text={AGENT_PROMPT} label="Sao chép prompt" />
             ) : (
               <Command
                 text={method().command}
-                label="Copy command"
+                label="Sao chép lệnh"
                 picker={<MethodMenu methods={installMethods} value={method()} onChange={(option) => setPickedMethod(option.id)} />}
               />
             )
@@ -182,19 +182,19 @@ function Onboarding() {
       <section class="guide" aria-labelledby="guide-title">
         <header class="guide-head">
           <h1 id="guide-title" class="guide-title">
-            {remote() ? "Connect an agent on another computer" : "Connect your agent"}
+            {remote() ? "Kết nối agent trên máy khác" : "Kết nối agent của bạn"}
             <Show when={connected()}>
               <span class="guide-connected">
                 <span aria-hidden="true">·</span>
-                <span class="ok">Connected</span>
+                <span class="ok">Đã kết nối</span>
               </span>
             </Show>
           </h1>
           <p class="guide-sub">
-            <Show when={remote()} fallback="This page checks each step as it happens.">
-              For an agent on a server, a dev box or another laptop.{" "}
+            <Show when={remote()} fallback="Trang này tự đối chiếu từng bước ngay khi bạn làm.">
+              Dành cho agent chạy trên server, dev box hoặc laptop khác.{" "}
               <button type="button" class="link" onClick={() => setWhere("here")}>
-                Agent on this computer?
+                Agent chạy trên máy này?
               </button>
             </Show>
           </p>
@@ -214,12 +214,12 @@ function Onboarding() {
           when={remote()}
           fallback={
             <Tabs value={how()} onChange={(value) => setHow(value as How)}>
-              <Tabs.List class="tabs" aria-label="How to set it up">
+              <Tabs.List class="tabs" aria-label="Cách thiết lập">
                 <Tabs.Trigger class="tab" value="agent">
-                  <span>Ask your agent</span>
+                  <span>Nhờ agent làm</span>
                 </Tabs.Trigger>
                 <Tabs.Trigger class="tab" value="manual">
-                  <span>Do it yourself</span>
+                  <span>Tự làm</span>
                 </Tabs.Trigger>
                 <Tabs.Indicator class="tab-indicator" />
               </Tabs.List>
@@ -244,14 +244,14 @@ function Onboarding() {
             <div class="steps">
               <Step
                 number={1}
-                title="On that computer, run"
+                title="Trên máy đó, chạy"
                 done={connected()}
-                description="Installs browse there, opens its relay to other computers and prints its address and a pairing code."
+                description="Cài browse trên máy đó, mở relay cho máy khác và in ra địa chỉ kèm mã ghép nối."
               >
                 <Show when={!connected()}>
                   <Command
                     text={remoteMethod().command}
-                    label="Copy command"
+                    label="Sao chép lệnh"
                     picker={
                       <MethodMenu
                         methods={remoteInstallMethods}
@@ -264,9 +264,9 @@ function Onboarding() {
               </Step>
               <Step
                 number={2}
-                title="Enter its address and code"
+                title="Nhập địa chỉ và mã của máy đó"
                 done={connected()}
-                description={connected() ? <AgentDone relay={relay} pairedBy={pairedBy()} /> : "The code works once, within 10 minutes."}
+                description={connected() ? <AgentDone relay={relay} pairedBy={pairedBy()} /> : "Mã dùng được một lần, trong vòng 10 phút."}
               >
                 <Show when={!connected()}>
                   <RelayForm relay={relay} remote />
@@ -281,9 +281,9 @@ function Onboarding() {
           <div class="hr" />
           <footer class="guide-foot">
             <span class="muted">
-              Agent on another computer?{" "}
+              Agent chạy trên máy khác?{" "}
               <button type="button" class="link" onClick={() => setWhere("remote")}>
-                Connect to it
+                Kết nối tới máy đó
               </button>
             </span>
           </footer>
@@ -293,12 +293,12 @@ function Onboarding() {
           <div class="hr" />
           <footer class="guide-foot">
             <Button variant="neutral" size="large" onClick={() => location.assign(settingsUrl())}>
-              Open settings
+              Mở cài đặt
             </Button>
             <span class="sep" aria-hidden="true" />
             <span class="muted">
-              You're set. Run saved flows from the Macro Panel (right-click the browse toolbar icon). When an agent needs you for a login, the page shows a card. The debugging bar's button (Cancel
-              or OK) disconnects browse from every tab; click the browse button on a tab to lend it again.
+              Xong rồi. Chạy các macro đã lưu từ bảng điều khiển (chuột phải icon browse trên toolbar). Khi agent cần bạn đăng nhập, trang sẽ hiện thẻ thông báo. Nút trên thanh debug (Cancel
+              hoặc OK) ngắt browse khỏi mọi tab; bấm nút browse trên tab để cho agent dùng lại.
             </span>
           </footer>
         </Show>
@@ -363,7 +363,7 @@ function Command(props: { text: string; label: string; picker?: JSX.Element }) {
 function MethodMenu(props: { methods: InstallMethod[]; value: InstallMethod; onChange: (method: InstallMethod) => void }) {
   return (
     <Menu placement="bottom-start" gutter={4}>
-      <Menu.Trigger class="cmd-menu" aria-label="Install method">
+      <Menu.Trigger class="cmd-menu" aria-label="Cách cài đặt">
         {props.value.label}
         <Icon name="chevron-down" size="small" />
       </Menu.Trigger>
@@ -398,16 +398,16 @@ function AgentDone(props: { relay: Relay; pairedBy: "link" | "code" | undefined 
   const remote = () => (state()?.relay.remote ? state()?.relay.address : undefined)
   return (
     <>
-      {props.pairedBy ? "Paired and connected" : "Connected"}
+      {props.pairedBy ? "Đã ghép nối và kết nối" : "Đã kết nối"}
       <Show when={state()?.browser}>
         {(browser) => (
           <>
-            {". This browser is "}
+            {". Trình duyệt này là "}
             <span class="kbd">{browser().id}</span>
           </>
         )}
       </Show>
-      <Show when={remote()}>{(address) => <>{" on the relay at "}<span class="kbd">{address()}</span></>}</Show>
+      <Show when={remote()}>{(address) => <>{" trên relay tại "}<span class="kbd">{address()}</span></>}</Show>
       .
     </>
   )
@@ -421,8 +421,7 @@ function AgentStep(props: {
   linkNote: string | undefined
   onPaired: () => void
 }) {
-  const here = (remote: string | undefined) => (remote ? `the relay at ${remote}` : "the relay on this computer")
-  const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
+  const here = (remote: string | undefined) => (remote ? `relay tại ${remote}` : "relay trên máy này")
   const kind = () => props.step.kind
   const remote = () => ("remote" in props.step ? props.step.remote : undefined)
   const unpacked = () => (props.step.kind === "update-extension" ? props.step.unpacked || chrome.runtime.id === unpackedExtensionId : false)
@@ -434,28 +433,28 @@ function AgentStep(props: {
 
       <Switch>
         <Match when={kind() === "checking"}>
-          <Waiting>Checking…</Waiting>
+          <Waiting>Đang kiểm tra…</Waiting>
         </Match>
         <Match when={kind() === "install"}>
-          <Waiting>Waiting for your agent to connect…</Waiting>
+          <Waiting>Đang chờ agent của bạn kết nối…</Waiting>
         </Match>
         <Match when={kind() === "finishing"}>
-          <Waiting>Finishing setup from your terminal. Keep install running.</Waiting>
+          <Waiting>Đang hoàn tất thiết lập từ terminal của bạn. Giữ lệnh install chạy nhé.</Waiting>
         </Match>
         <Match when={props.step.kind === "pair" && props.step}>
           {(pair) => (
             <>
               <Note tone="warn">
                 {pair().reason === "code-rejected"
-                  ? `${capitalized(here(pair().remote))} didn't accept the pairing code: it was mistyped, already used or expired.`
+                  ? `${here(pair().remote)} không nhận mã ghép nối này: mã bị gõ sai, đã dùng rồi hoặc hết hạn.`
                   : pair().reason === "refused"
-                    ? `${capitalized(here(pair().remote))} refused this browser's pairing: it was unpaired there, or that relay is a new install.`
-                    : `browse found ${here(pair().remote)}, but this browser isn't paired with it yet.`}{" "}
-                {pair().remote ? "" : "Run install again: it pairs by itself, or prints a code to enter below."}
+                    ? `${here(pair().remote)} đã từ chối ghép nối với trình duyệt này: trình duyệt này bị huỷ ghép nối ở đó, hoặc relay đó mới cài.`
+                    : `browse tìm thấy ${here(pair().remote)}, nhưng trình duyệt này chưa ghép nối với nó.`}{" "}
+                {pair().remote ? "" : "Chạy lại lệnh install: nó tự ghép nối, hoặc in ra mã để nhập bên dưới."}
               </Note>
               <CodeForm
                 relay={props.relay}
-                label={pair().remote ? "Run `browse pair` on that computer and enter the code it prints:" : "Or enter the code `browse pair` prints:"}
+                label={pair().remote ? "Chạy `browse pair` trên máy đó rồi nhập mã được in ra:" : "Hoặc nhập mã mà `browse pair` in ra:"}
                 onPaired={props.onPaired}
               />
             </>
@@ -465,59 +464,59 @@ function AgentStep(props: {
           {(waiting) =>
             waiting().pairing === "code" ? (
               <Waiting>
-                Code saved. It pairs as soon as {here(waiting().remote)} runs, within 10 minutes of <code>pair</code>.
+                Đã lưu mã. Sẽ ghép nối ngay khi {here(waiting().remote)} chạy, trong vòng 10 phút kể từ <code>pair</code>.
               </Waiting>
             ) : (
-              <Waiting>Paired with {here(waiting().remote)}. The relay starts when your agent uses the browse tools.</Waiting>
+              <Waiting>Đã ghép nối với {here(waiting().remote)}. Relay sẽ chạy khi agent của bạn dùng các tool của browse.</Waiting>
             )
           }
         </Match>
         <Match when={props.step.kind === "connecting" && props.step}>
-          {(connecting) => <Waiting>{connecting().pairing ? "Pairing" : "Connecting"} with {here(connecting().remote)}…</Waiting>}
+          {(connecting) => <Waiting>Đang {connecting().pairing ? "ghép nối" : "kết nối"} với {here(connecting().remote)}…</Waiting>}
         </Match>
         <Match when={kind() === "update-cli"}>
           <Note tone="warn">
-            This extension is newer than the browse CLI on this computer. Run this, then restart your agent. (With automatic
-            updates on, the CLI catches up by itself within a day.)
+            Extension này mới hơn browse CLI trên máy này. Chạy lệnh này rồi khởi động lại agent của bạn. (Bật tự động
+            cập nhật thì CLI tự bắt kịp trong vòng một ngày.)
           </Note>
-          <Command text={props.relay.state()?.autoUpdate ? cliUpdateCommand(props.relay.state()!.autoUpdate!) : installCommand} label="Copy command" />
+          <Command text={props.relay.state()?.autoUpdate ? cliUpdateCommand(props.relay.state()!.autoUpdate!) : installCommand} label="Sao chép lệnh" />
         </Match>
         <Match when={kind() === "update-extension"}>
           <Show
             when={!unpacked()}
             fallback={
               <Note tone="warn">
-                <Rich text={unpackedReloadAdvice} />
+                <Rich text={unpackedReloadHint} />
               </Note>
             }
           >
             <Note tone="warn">
-              This extension is older than the browse CLI on this computer. Chrome updates it within a few hours; to update
-              now, open the extensions page, turn on Developer mode and click Update.
+              Extension này cũ hơn browse CLI trên máy này. Chrome sẽ tự cập nhật trong vài giờ; muốn cập nhật ngay thì
+              mở trang tiện ích, bật Developer mode rồi bấm Update.
             </Note>
             <div class="actions">
               <Button variant="neutral" onClick={() => void chrome.tabs.create({ url: "chrome://extensions" })}>
-                Open the extensions page
+                Mở trang tiện ích
               </Button>
             </div>
           </Show>
         </Match>
         <Match when={kind() === "mismatch"}>
-          <Note tone="warn">This extension and the browse CLI on this computer don't match. Run install again, then reconnect.</Note>
+          <Note tone="warn">Extension này và browse CLI trên máy này không khớp nhau. Chạy lại lệnh cài đặt, rồi bấm Kết nối lại.</Note>
           <div class="actions">
             <Button variant="neutral" icon="refresh" onClick={() => props.relay.send({ type: "agents.reconnect" })}>
-              Reconnect
+              Kết nối lại
             </Button>
           </div>
         </Match>
         <Match when={kind() === "conflict"}>
           <Note tone="warn">
-            browse in another browser or profile holds the relay's connection. Close it there (or quit that browser), then
-            reconnect.
+            browse trong trình duyệt hoặc profile khác đang giữ kết nối relay. Đóng nó ở đó (hoặc thoát hẳn trình duyệt
+            đó), rồi bấm Kết nối lại.
           </Note>
           <div class="actions">
             <Button variant="neutral" icon="refresh" onClick={() => props.relay.send({ type: "agents.reconnect" })}>
-              Reconnect
+              Kết nối lại
             </Button>
           </div>
         </Match>
@@ -538,10 +537,10 @@ function CodeForm(props: { relay: Relay; label: string; onPaired: () => void }) 
     if (message.type !== "relay.result" || !pending()) return
     setPending(false)
     if (message.status === "connected") props.onPaired()
-    if (message.status === "invalid-code") return setNote("That isn't a pairing code. Enter the 8 characters `browse pair` prints (XXXX-XXXX).")
+    if (message.status === "invalid-code") return setNote("Mã ghép nối chưa đúng. Nhập 8 ký tự mà `browse pair` in ra (dạng XXXX-XXXX).")
     setCode("")
     const address = message.address ?? ""
-    setNote(message.status === "connecting" ? `The relay ${address.startsWith("localhost:") ? "on this computer" : `at ${address}`} hasn't answered yet. This updates when it does.` : undefined)
+    setNote(message.status === "connecting" ? `Relay ${address.startsWith("localhost:") ? "trên máy này" : `tại ${address}`} chưa trả lời. Có phản hồi thì dòng này tự cập nhật.` : undefined)
   })
   return (
     <form
@@ -559,9 +558,9 @@ function CodeForm(props: { relay: Relay; label: string; onPaired: () => void }) 
         <Rich text={props.label} />
       </p>
       <div class="inline-form">
-        <TextInput value={code()} onInput={(event) => setCode(event.currentTarget.value)} placeholder="XXXX-XXXX" aria-label="Pairing code" autocomplete="off" spellcheck={false} />
+        <TextInput value={code()} onInput={(event) => setCode(event.currentTarget.value)} placeholder="XXXX-XXXX" aria-label="Mã ghép nối" autocomplete="off" spellcheck={false} />
         <Button type="submit" variant="contrast" disabled={pending()}>
-          {pending() ? "Pairing…" : "Pair"}
+          {pending() ? "Đang ghép nối…" : "Ghép nối"}
         </Button>
       </div>
       <Show when={note()}>{(text) => <Note tone="warn"><Rich text={text()} /></Note>}</Show>
