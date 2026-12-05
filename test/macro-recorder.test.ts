@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, beforeEach, describe, expect, setSystemTime, test } from "bun:test"
 import { installChrome, StubEvent, settle } from "./chrome-stub"
 import { macroSchemaVersion } from "../src/agent-relay/protocol"
 import { MacroStore } from "../src/background/macro/store"
@@ -30,10 +30,12 @@ const tabs = stub.chrome.tabs as unknown as {
 const originalSendMessage = tabs.sendMessage
 let stopReply: { flushed: number; pending: number } = { flushed: 0, pending: 0 }
 let frameStopReplies = new Map<number, { flushed: number; pending: number }>()
+let frameStatusReplies = new Map<number, { ok: boolean; sessionId: string; documentId?: string }>()
 let initFails = false
 tabs.sendMessage = async (tabId: number, message: unknown, options?: { frameId?: number }) => {
   const action = (message as { action?: string }).action
   if (action === "macro.record.init") return initFails ? { ok: false, error: "không arm được" } : { ok: true }
+  if (action === "macro.record.status") return frameStatusReplies.get(options?.frameId ?? 0)
   if (action === "macro.record.stop") return frameStopReplies.get(options?.frameId ?? 0) ?? stopReply
   return await originalSendMessage(tabId, message)
 }
@@ -46,12 +48,23 @@ afterAll(() => {
 /** Captures the storage access-level restriction the worker must set before it talks to content scripts. */
 const storageLocal = stub.chrome.storage.local as unknown as Record<string, unknown>
 let accessLevelCalls: string[] = []
+let rejectAccessLevel = false
 const originalSetAccessLevel = storageLocal.setAccessLevel
 storageLocal.setAccessLevel = async (options: { accessLevel: string }) => {
   accessLevelCalls.push(options.accessLevel)
+  if (rejectAccessLevel) throw new Error("permission denied")
+}
+const scripting = (stub.chrome as unknown as { scripting: { executeScript: (...args: any[]) => Promise<unknown> } }).scripting
+const originalExecuteScript = scripting.executeScript
+let scriptInjectionCalls = 0
+scripting.executeScript = async (...args) => {
+  scriptInjectionCalls++
+  return await originalExecuteScript(...args)
 }
 afterAll(() => {
   if (originalSetAccessLevel) storageLocal.setAccessLevel = originalSetAccessLevel
+  scripting.executeScript = originalExecuteScript
+  setSystemTime()
 })
 
 const draftOf = async () =>
@@ -93,6 +106,7 @@ async function setup(overrides: { url?: string; lent?: boolean } = {}) {
   initFails = false
   stopReply = { flushed: 0, pending: 0 }
   frameStopReplies = new Map()
+  frameStatusReplies = new Map()
   const win = await stub.chrome.windows.create({ url: overrides.url ?? "https://example.com/form" })
   const tab = [...stub.state.tabs.values()].at(-1)!
   targetTabId = tab.id
@@ -122,6 +136,9 @@ async function lastWindow() {
 }
 
 const reset = async () => {
+  rejectAccessLevel = false
+  scriptInjectionCalls = 0
+  if (originalSetAccessLevel) storageLocal.setAccessLevel = originalSetAccessLevel
   // End any session the previous test left, so the module's in-memory session/leases reset with the storage.
   try {
     await MacroRecording.stop()
@@ -237,6 +254,24 @@ describe("direct recording: event validation", () => {
     await started()
     expect(accessLevelCalls).toContain("TRUSTED_CONTEXTS")
     await MacroRecording.discard()
+  })
+
+  test("Start fails closed before injection when TRUSTED_CONTEXTS is missing or rejected", async () => {
+    await setup()
+    const original = storageLocal.setAccessLevel
+    storageLocal.setAccessLevel = undefined
+    const beforeMissing = scriptInjectionCalls
+    await expect(MacroRecording.start({})).rejects.toThrow("không hỗ trợ giới hạn quyền đọc storage")
+    expect(scriptInjectionCalls).toBe(beforeMissing)
+    expect(await draftOf()).toBeUndefined()
+    expect(await markerOf()).toBeUndefined()
+
+    storageLocal.setAccessLevel = async () => { throw new Error("permission denied") }
+    await expect(MacroRecording.start({})).rejects.toThrow("Không khóa được storage")
+    expect(scriptInjectionCalls).toBe(beforeMissing)
+    expect(await draftOf()).toBeUndefined()
+    expect(await markerOf()).toBeUndefined()
+    storageLocal.setAccessLevel = original
   })
 
   test("trusted click/fill/check/select append in order behind a durable ACK; password fills only pass redacted", async () => {
@@ -382,6 +417,50 @@ describe("direct recording: navigation ordering", () => {
     await MacroRecording.discard()
   })
 
+  test("a fill ACK cannot stand in for an unrecorded Enter/form-submit trigger", async () => {
+    await started()
+    event({ kind: "fill", selectorCandidates: [{ type: "css", value: "#email" }], value: "a@example.com", frame: "main" }, 1, "fill-1")
+    await settle()
+    commit({ url: "https://example.com/submitted", transitionType: "form_submit" })
+    await settle()
+    ready("https://example.com/submitted")
+    await settle()
+    const draft = await draftOf()
+    expect(draft?.steps.map((step) => step.kind)).toEqual(["fill", "unsupported"])
+    expect(draft?.incomplete?.reasons).toContain("Một thao tác gây điều hướng bị mất khi ghi")
+    await MacroRecording.discard()
+  })
+
+  test("SPA submit and delayed SPA redirects are not falsely attributed to a prior fill or click", async () => {
+    const history = (transitionType: string, url: string) =>
+      ((stub.chrome as unknown as { webNavigation: { onHistoryStateUpdated: StubEvent } }).webNavigation.onHistoryStateUpdated).emit({
+        tabId: targetTabId,
+        frameId: 0,
+        url,
+        transitionType,
+      })
+    await started()
+    event({ kind: "fill", selectorCandidates: [{ type: "css", value: "#email" }], value: "a@example.com", frame: "main" }, 1, "fill-1")
+    await settle()
+    history("form_submit", "https://example.com/spa-submit")
+    await settle()
+    let draft = await draftOf()
+    expect(draft?.steps.map((step) => step.kind)).toEqual(["fill", "unsupported"])
+    await MacroRecording.discard()
+
+    await started()
+    event(click("#old-route"), 1, "click-1")
+    await settle()
+    setSystemTime(Date.now() + 6_000)
+    history("generated", "https://example.com/unrelated-spa-route")
+    await settle()
+    draft = await draftOf()
+    expect(draft?.steps.map((step) => step.kind)).toEqual(["click", "unsupported"])
+    expect(draft?.incomplete?.reasons).toContain("Một thao tác gây điều hướng bị mất khi ghi")
+    await MacroRecording.discard()
+    setSystemTime()
+  })
+
   test("an unrelated typed/address-bar navigation after an older click is not falsely attributed to that click", async () => {
     await started()
     event(click("#no-navigation"), 1, "e1")
@@ -394,6 +473,22 @@ describe("direct recording: navigation ordering", () => {
     expect(draft?.steps.map((step) => step.kind)).toEqual(["click", "unsupported"])
     expect(draft?.incomplete?.reasons).toContain("Một thao tác gây điều hướng bị mất khi ghi")
     await MacroRecording.discard()
+  })
+
+  test("a delayed navigation cannot reuse an old durable click trigger", async () => {
+    await started()
+    event(click("#old-click"), 1, "e1")
+    await settle()
+    setSystemTime(Date.now() + 6_000)
+    commit({ url: "https://example.com/later", transitionType: "generated" })
+    await settle()
+    ready("https://example.com/later")
+    await settle()
+    const draft = await draftOf()
+    expect(draft?.steps.map((step) => step.kind)).toEqual(["click", "unsupported"])
+    expect(draft?.incomplete?.reasons).toContain("Một thao tác gây điều hướng bị mất khi ghi")
+    await MacroRecording.discard()
+    setSystemTime()
   })
 
   test("a navigation whose trigger was lost before the worker received it becomes a sentinel at the boundary", async () => {
@@ -475,6 +570,23 @@ describe("direct recording: Stop / Discard / Save", () => {
     ready("https://example.com/form")
     await settle()
     expect((await MacroRecording.status()).phase).toBe("recording")
+    await MacroRecording.discard()
+  })
+
+  test("concurrent Ghi lại and Ghi cannot let an old zero-step backup overwrite the new live session", async () => {
+    await started()
+    await MacroRecording.stop()
+    const oldDraft = await draftOf()
+    const [restart, competingStart] = await Promise.allSettled([
+      MacroRecording.restart({}),
+      MacroRecording.start({}),
+    ])
+    expect(restart.status).toBe("fulfilled")
+    expect(competingStart.status).toBe("rejected")
+    const current = await draftOf()
+    expect(current?.state).toBe("recording")
+    expect(current?.macroId).not.toBe(oldDraft?.macroId)
+    expect((await markerOf())?.tabId).toBe(targetTabId)
     await MacroRecording.discard()
   })
 
@@ -601,7 +713,7 @@ describe("direct recording: caps and recovery", () => {
     await settle()
     // The worker dies and wakes: the marker says a session existed, so the capture may have lost events.
     const { markerLive } = await MacroRecording.recover()
-    expect(markerLive).toBe(true)
+    expect(markerLive).toBe(false) // the session marker existed, but the content status handshake was not live in this stub
     const draft = await draftOf()
     expect(draft?.state).toBe("interrupted")
     expect(draft?.steps.some((step) => step.kind === "unsupported")).toBe(true)
@@ -611,6 +723,33 @@ describe("direct recording: caps and recovery", () => {
     // No recording is running anymore, yet the draft must be resolved before another Start.
     await expect(MacroRecording.start({})).rejects.toThrow("Còn bản ghi macro")
     await MacroRecording.discard()
+  })
+
+  test("worker recovery verifies armed iframe recorders and Stop still drains every restored frame", async () => {
+    const webNavigation = (stub.chrome as unknown as { webNavigation: { getAllFrames: (options: { tabId: number }) => Promise<unknown[]> } }).webNavigation
+    const originalFrames = webNavigation.getAllFrames
+    webNavigation.getAllFrames = async () => [
+      { frameId: 0, url: "https://example.com/form" },
+      { frameId: 3, url: "https://embed.example/frame" },
+    ]
+    try {
+      await started()
+      frameStatusReplies.set(0, { ok: true, sessionId })
+      frameStatusReplies.set(3, { ok: true, sessionId })
+      const recovered = await MacroRecording.recover()
+      expect(recovered.markerLive).toBe(true)
+      const subSender = { ...sender(), frameId: 3 } as chrome.runtime.MessageSender
+      event({ kind: "unsupported", reason: "Thao tác bên trong iframe không chạy lại được", frame: "main" }, 1, "iframe-1", sessionId, subSender)
+      await settle()
+      frameStopReplies.set(0, { flushed: 0, pending: 0 })
+      frameStopReplies.set(3, { flushed: 0, pending: 1 })
+      await MacroRecording.stop()
+      const draft = await draftOf()
+      expect(draft?.steps.some((step) => step.kind === "unsupported")).toBe(true)
+      expect(draft?.incomplete?.reasons).toContain("Có thao tác chưa được xác nhận khi dừng ghi")
+    } finally {
+      webNavigation.getAllFrames = originalFrames
+    }
   })
 
   test("a finished draft (stopped) at wake keeps waiting for Save/Discard; its orphan marker is cleaned", async () => {

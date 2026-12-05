@@ -85,7 +85,7 @@ async function readState(): Promise<RunState | undefined> {
  * `aborted` stops a run in flight: after `macros.run stop` no further marker is written and no further step is
  * dispatched, even for the step already under way.
  */
-type Session = { aborted: boolean }
+type Session = { aborted: boolean; driving: boolean; tabId?: number }
 let active: { runId: string; session: Session } | undefined
 
 /**
@@ -94,11 +94,18 @@ let active: { runId: string; session: Session } | undefined
  * lease is released when the session ends (`endOwnSession`) — an interrupted run keeps nothing running, so it no
  * longer blocks a direct Start; `waiting-input` does keep it (the replay is still the active automation).
  */
-function beginSession(runId: string, options: { duringRecovery?: boolean; lease?: boolean } = {}): Session {
+function beginSession(runId: string, options: { duringRecovery?: boolean; lease?: boolean; tabId?: number } = {}): Session {
   if (active) throw new Error(`Đang có replay macro chạy ở đây rồi (${active.runId})`)
   if (options.lease !== false) MacroActivity.reserveGlobal("macro-replay", { duringRecovery: options.duringRecovery })
+  try {
+    // A replay target is also a per-tab owner lock: no toolbar lend or agent command may drive it concurrently.
+    if (options.tabId !== undefined) MacroActivity.reserveTab(options.tabId, "macro-replay")
+  } catch (error) {
+    if (options.lease !== false) MacroActivity.releaseGlobal("macro-replay")
+    throw error
+  }
   // Set synchronously, before any await: two racing callers must not both pass this line.
-  const session: Session = { aborted: false }
+  const session: Session = { aborted: false, driving: false, ...(options.tabId !== undefined ? { tabId: options.tabId } : {}) }
   active = { runId, session }
   return session
 }
@@ -107,6 +114,7 @@ function beginSession(runId: string, options: { duringRecovery?: boolean; lease?
 function endOwnSession(session: Session) {
   if (active?.session === session) {
     active = undefined
+    if (session.tabId !== undefined) MacroActivity.releaseTab(session.tabId, "macro-replay")
     MacroActivity.releaseGlobal("macro-replay")
   }
 }
@@ -431,13 +439,19 @@ async function checkUnexpectedNavigation(entry: RunState, macro: MacroRecord, in
 }
 
 async function drive(entry: RunState, macro: MacroRecord, session: Session): Promise<void> {
+  session.driving = true
+  let keepForInput = false
   try {
     // A `completed` marker means this step is done; anything else starts (or re-starts) at the marked step.
     let index = entry.phase === "completed" ? entry.stepIndex + 1 : entry.stepIndex
     while (index < macro.steps.length) {
       if (session.aborted) return
       const arrived = await driveStep(entry, macro, index, session)
-      if (arrived === "stopped") return
+      if (arrived === "stopped") {
+        const current = await readState()
+        keepForInput = current !== undefined && current.runId === active?.runId && current.status === "waiting-input"
+        return
+      }
       index = arrived
     }
     // Every step consumed: the run is complete. A crash before this write re-enters at the last `completed`
@@ -448,7 +462,9 @@ async function drive(entry: RunState, macro: MacroRecord, session: Session): Pro
     // A bug or an unexpected failure: leave a terminal marker, never a `running` one recovery would re-drive.
     await persist(session, { ...entry, status: "failed", reason: `Replay dừng bất thường: ${text(error)}` })
   } finally {
-    endOwnSession(session)
+    session.driving = false
+    // waiting-input is active automation, not terminal: retain both global and tab leases for Continue/Stop.
+    if (!keepForInput) endOwnSession(session)
   }
 }
 
@@ -475,6 +491,7 @@ export async function start(macroId: string): Promise<RunState> {
 
   const runId = crypto.randomUUID()
   const session = beginSession(runId)
+  let createdTabId: number | undefined
   try {
     const initial: RunState = { runId, macroId, stepIndex: 0, phase: "before-dispatch", startedAt: Date.now(), status: "running", total: macro.steps.length }
     if ((await persist(session, initial)) !== true)
@@ -485,6 +502,11 @@ export async function start(macroId: string): Promise<RunState> {
       throw new Error(`Không mở được tab replay: ${text(error)}`)
     })
     if (tab.id === undefined) throw new Error("Tab replay vừa mở không có id")
+    createdTabId = tab.id
+    // Lock the replay tab synchronously as soon as Chrome gives us its id; agent commands/lend may use other tabs,
+    // but cannot attach to or drive this replay target.
+    MacroActivity.reserveTab(tab.id, "macro-replay")
+    session.tabId = tab.id
     const opened: RunState = { ...initial, tabId: tab.id }
     if ((await persist(session, opened)) !== true)
       throw new Error(`Không lưu được marker replay (${lastStorageError}); chưa chạy gì`)
@@ -494,6 +516,7 @@ export async function start(macroId: string): Promise<RunState> {
     void drive(opened, macro, session)
     return opened
   } catch (error) {
+    if (createdTabId !== undefined) await chrome.tabs.remove(createdTabId).catch(() => undefined)
     endOwnSession(session)
     await clearState()
     throw error
@@ -504,9 +527,12 @@ export async function start(macroId: string): Promise<RunState> {
  * tab is still the replay's (same origin as the macro's start page) before going on. The fill itself is not
  * dispatched — the user just did it. */
 export async function continueRun(): Promise<RunState> {
+  if (MacroActivity.isRecoveryPending()) throw new Error(MacroActivity.recoveryPendingReason())
   const state = await readState()
   if (!state || state.status !== "waiting-input") throw new Error("Không có replay macro nào đang chờ nhập")
-  const session = beginSession(state.runId)
+  const session = active?.runId === state.runId
+    ? active.session
+    : beginSession(state.runId, { tabId: state.tabId })
   try {
     const macro = await MacroStore.get(state.macroId)
     if (!macro) return await conclude(session, state, "interrupted", "Macro bị xoá trong lúc replay chờ bạn nhập")
@@ -536,6 +562,8 @@ export async function stop(): Promise<JsonObject> {
   const session = sessionOf(state.runId)
   if (session) session.aborted = true
   await clearState()
+  // A waiting-input session has no drive loop left to release its lease; a running loop releases in its finally.
+  if (session && !session.driving) endOwnSession(session)
   return { stopped: true, runId: state.runId, macroId: state.macroId, stepIndex: state.stepIndex, phase: state.phase, total: state.total }
 }
 
@@ -580,8 +608,10 @@ export async function progress(): Promise<JsonObject> {
  */
 export async function recover(): Promise<void> {
   const state = await readState()
-  if (!state || state.status !== "running" || active) return
-  const session = beginSession(state.runId, { duringRecovery: true })
+  if (!state || (state.status !== "running" && state.status !== "waiting-input") || active) return
+  // A redacted-input pause is still an active replay: hold both global and target-tab leases across worker restart.
+  const session = beginSession(state.runId, { duringRecovery: true, tabId: state.tabId })
+  if (state.status === "waiting-input") return
   try {
     const macro = await MacroStore.get(state.macroId)
     if (!macro) {
@@ -609,6 +639,16 @@ export async function recover(): Promise<void> {
           await conclude(session, state, "interrupted", "The replay tab was lost before step 1 and the replacement tab has no id")
           return
         }
+        const oldTabId = session.tabId
+        if (oldTabId !== undefined) MacroActivity.releaseTab(oldTabId, "macro-replay")
+        session.tabId = undefined // global replay lease blocks agent/lend while the replacement target is claimed
+        try {
+          MacroActivity.reserveTab(tab.id, "macro-replay")
+        } catch (error) {
+          await chrome.tabs.remove(tab.id).catch(() => undefined)
+          throw error
+        }
+        session.tabId = tab.id
         resumable = { ...state, tabId: tab.id }
         if ((await persist(session, resumable)) !== true) {
           await conclude(session, state, "interrupted", `Không lưu được id tab thay thế (${lastStorageError}); chưa dispatch gì`)

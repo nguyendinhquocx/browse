@@ -18,6 +18,7 @@ const socket = installFakeRelaySocket({ port: PORT, token: TOKEN })
 
 await stub.chrome.storage.local.set({ agentRelayPort: PORT, agentRelayTokens: { [`127.0.0.1:${PORT}`]: TOKEN } })
 const { createAgentRelay } = await import("../../src/background/agent-relay")
+const { MacroActivity } = await import("../../src/background/macro/activity")
 const { TabCleanup } = await import("../../src/background/tab-cleanup")
 const relay = createAgentRelay({ changed: () => {}, badgesChanged: () => {} })
 
@@ -90,6 +91,8 @@ const group = (groupId: number) => stub.state.groups.get(groupId)
 const tab = (tabId: number) => stub.state.tabs.get(tabId)!
 
 beforeEach(async () => {
+  MacroActivity.releaseGlobal("macro-replay")
+  MacroActivity.releaseGlobal("direct-recording")
   stub.state.windows.clear()
   stub.state.tabs.clear()
   stub.state.groups.clear()
@@ -106,6 +109,30 @@ beforeEach(async () => {
 })
 
 await until(() => relay.state().status === "connected")
+
+describe("macro replay tab ownership", () => {
+  test("the real relay command handler and toolbar lend refuse the locked replay target, while other tabs remain available", async () => {
+    const { userTab } = await userWindow()
+    MacroActivity.reserveGlobal("macro-replay")
+    MacroActivity.reserveTab(userTab, "macro-replay")
+    try {
+      const id = nextCommand++
+      socket().deliver({ id, method: "debugger.sendCommand", params: { tabId: userTab, method: "Page.getLayoutMetrics" } })
+      await until(() => socket().received.some((message) => message.id === id))
+      const reply = socket().received.find((message) => message.id === id)!
+      expect(reply.error).toContain("tab này đang chạy một macro replay")
+      expect(await command("ping", {})).toEqual({})
+
+      const clicksBefore = socket().received.filter((message) => message.method === "toolbar.clicked").length
+      await relay.attachTab(userTab)
+      expect(socket().received.filter((message) => message.method === "toolbar.clicked").length).toBe(clicksBefore)
+      expect(MacroActivity.reserveAgentTab(userTab)).toMatchObject({ reason: "tab này đang chạy một macro replay" })
+    } finally {
+      MacroActivity.releaseTab(userTab, "macro-replay")
+      MacroActivity.releaseGlobal("macro-replay")
+    }
+  })
+})
 
 describe("grouping: one group per session", () => {
   beforeEach(() => stub.chrome.storage.local.set({ agentTabsGrouping: "session" }))

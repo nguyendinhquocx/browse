@@ -7,6 +7,8 @@ import { installChrome, settle, StubEvent } from "../chrome-stub"
 // (isolated.test.ts) because the worker's WebSocket must be a fake and the globals would leak across files.
 
 const stub = installChrome()
+// Chrome supports TRUSTED_CONTEXTS; the browser stub needs to expose the permission-boundary API explicitly.
+;(stub.chrome.storage.local as unknown as { setAccessLevel: (options: { accessLevel: string }) => Promise<void> }).setAccessLevel = async () => undefined
 ;(globalThis as { __OPENCODE_BROWSER_BUILD__?: string }).__OPENCODE_BROWSER_BUILD__ = "test"
 ;(globalThis as { __OPENCODE_BROWSER_TEST_HOOKS__?: boolean }).__OPENCODE_BROWSER_TEST_HOOKS__ = false
 
@@ -162,9 +164,11 @@ describe("Side Panel direct recording via the macro.ui bridge", () => {
     await captureEvent(clickStep("#save"), 1, "e1")
     await captureEvent({ kind: "fill", selectorCandidates: [{ type: "css", value: "#user" }], value: "minh@example.com", frame: "main" }, 2, "e2")
     const stopped = await ui("record.stop")
-    const draft = stopped.direct as { phase: string; draft?: { state: string; stepCount: number; hasPlainValues: boolean } }
+    const draft = stopped.direct as { phase: string; target?: { title: string; host: string }; draft?: { state: string; stepCount: number; hasPlainValues: boolean } }
     expect(draft.draft?.state).toBe("stopped")
     expect(draft.draft?.stepCount).toBe(2)
+    expect(draft.target?.title).toBe("example.com")
+    expect(draft.target?.host).toBe("example.com")
     expect(draft.draft?.hasPlainValues).toBe(true)
     // Unsaved drafts are invisible to the MCP surface: the list reads only the shared store.
     const list = await ui("list")

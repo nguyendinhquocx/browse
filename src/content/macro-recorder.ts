@@ -27,7 +27,7 @@ const DRAIN_MS = 2_000
 /** A send the worker could not take (it was waking up) is retried briefly, in order, before it is declared lost. */
 const RETRY_MS = 350
 const RETRY_ATTEMPTS = 6
-/** Two trusted clicks on the same target inside this window read as one double-click gesture. */
+/** A trusted click and its same-turn checkbox/radio change are one gesture; separate clicks are never deduped. */
 const GESTURE_MS = 350
 
 type OutboxItem = { eventId: string; seq: number; body: Record<string, unknown> }
@@ -49,6 +49,8 @@ type State = {
   /** Sub frames report their first interaction once, then stay silent. */
   subReported: boolean
   documentId?: string
+  /** DOM listeners are removed on Stop/Discard, not merely made inert. */
+  cleanup: Array<() => void>
 }
 
 let state: State | undefined
@@ -72,7 +74,7 @@ function installRecorder() {
         else sendResponse({ ok: false, error: "Đã có phiên ghi khác trên trang này" })
         return
       }
-      state = { sessionId, mode, documentId: typeof documentId === "string" ? documentId : undefined, armed: true, stopped: false, seq: typeof sequenceBase === "number" ? sequenceBase : 0, outbox: [], sending: false, subReported: false }
+      state = { sessionId, mode, documentId: typeof documentId === "string" ? documentId : undefined, armed: true, stopped: false, seq: typeof sequenceBase === "number" ? sequenceBase : 0, outbox: [], sending: false, subReported: false, cleanup: [] }
       arm(state)
       sendResponse({ ok: true })
       // The Ready handshake: the main frame answers with its document, so the worker may show Đang ghi only now.
@@ -105,22 +107,27 @@ function installRecorder() {
 }
 
 function arm(active: State) {
+  const listen = (target: EventTarget, type: string, handler: EventListener, options?: AddEventListenerOptions | boolean) => {
+    target.addEventListener(type, handler, options)
+    active.cleanup.push(() => target.removeEventListener(type, handler, options))
+  }
   const options = { capture: true, passive: true } as AddEventListenerOptions
-  document.addEventListener("click", (event) => onClick(active, event as MouseEvent), options)
-  document.addEventListener("input", (event) => onInput(active, event as Event), options)
-  document.addEventListener("change", (event) => onChange(active, event as Event), options)
-  document.addEventListener("blur", (event) => {
+  listen(document, "click", (event) => onClick(active, event as MouseEvent), options)
+  listen(document, "input", (event) => onInput(active, event), options)
+  listen(document, "change", (event) => onChange(active, event), options)
+  listen(document, "blur", (event) => {
     const target = event.target
     if (target instanceof HTMLElement) flushFillFor(active, target)
   }, { capture: true })
-  document.addEventListener("keydown", (event) => {
-    if (event.isTrusted && event.key === "Enter") {
-      const target = event.target
+  listen(document, "keydown", (event) => {
+    const keyEvent = event as KeyboardEvent
+    if (keyEvent.isTrusted && keyEvent.key === "Enter") {
+      const target = keyEvent.target
       if (target instanceof HTMLElement) flushFillFor(active, target)
     }
   }, { capture: true })
   // The page is about to go: push the pending fill (best effort — the worker's navigation barrier covers a lost one).
-  window.addEventListener("pagehide", () => flushPendingFill(active), { capture: true })
+  listen(window, "pagehide", () => flushPendingFill(active), { capture: true })
 }
 
 function onClick(active: State, event: MouseEvent) {
@@ -261,10 +268,8 @@ function accessibleName(el: Element): string | undefined {
       const label = document.querySelector(`label[for="${CSS.escape(id)}"]`)?.textContent
       if (label && label.trim()) return label.trim()
     }
-    if (el instanceof HTMLInputElement) {
-      const value = el.getAttribute("value")
-      if (value && value.trim()) return value.trim()
-    }
+    // Never use an input's value/default-value attribute as its accessible name: password fields and other
+    // prefilled controls can put secrets into selectorCandidates even when the fill value itself is redacted.
     return undefined
   }
   const own = (el.textContent ?? "").trim()
@@ -398,4 +403,5 @@ function teardown(active: State) {
   active.armed = false
   active.outbox.length = 0
   active.pendingFill = undefined
+  for (const remove of active.cleanup.splice(0)) remove()
 }

@@ -180,10 +180,12 @@
   align-items: center;
   gap: 8px;
 }
-.macro-record-name {
+.macro-record-name,
+.macro-record-target {
   color: var(--v2-text-text-muted);
   font-size: 12px;
 }
+.macro-record-target { overflow-wrap: anywhere; }
 .macro-record input {
   width: 100%;
   min-width: 0;

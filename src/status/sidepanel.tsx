@@ -5,6 +5,7 @@ import { macroFromJson, type MacroRecord, type MacroRecordStatus } from "../agen
 import type { DirectState } from "../background/macro/recording"
 import { applyColorScheme, createRelay } from "./ui"
 import { visibleReplay } from "./replay-state"
+import { focusConnected, recordingAnnouncement, recordingTargetLabel } from "./recording-ui"
 import "./pages.css"
 import "./macros.css"
 
@@ -181,24 +182,19 @@ function SidePanel() {
       setRecordBusy("")
     }
   }
-  const startRecording = () => void runRecord("record.start", {}, () => {
-    // Ghi replaces itself with Starting controls; move focus to the next action, not the vanished entry button.
-    setTimeout(() => {
-      stopButton?.focus()
-      stopButton?.scrollIntoView({ block: "nearest" })
-    }, 50)
-  })
+  const focusRecordingControl = () => {
+    // Starting exposes Bỏ; after Ready this same ref points at Dừng. Never focus a detached element.
+    setTimeout(() => focusConnected(stopButton), 50)
+  }
+  const focusStartControl = () => setTimeout(() => focusConnected(startButton), 50)
+  const startRecording = () => void runRecord("record.start", {}, focusRecordingControl)
   const stopRecording = () =>
     void runRecord("record.stop", {}, () => {
-      // After a keyboard Stop the name is next; a zero-step draft has no name field, so focus Ghi lại instead.
-      setTimeout(() => {
-        const next = nameField ?? restartButton
-        next?.focus()
-        next?.scrollIntoView({ block: "nearest" })
-      }, 50)
+      // Prefer the live name field; zero-step drafts have none, so focus Ghi lại instead.
+      setTimeout(() => focusConnected(nameField, restartButton), 50)
     })
-  const discardDraft = () => void runRecord("record.discard", {}, () => startButton?.focus())
-  const restartDraft = () => void runRecord("record.restart")
+  const discardDraft = () => void runRecord("record.discard", {}, focusStartControl)
+  const restartDraft = () => void runRecord("record.restart", {}, focusRecordingControl)
   const saveDraft = async () => {
     setRecordBusy("record.save")
     setError("")
@@ -206,7 +202,7 @@ function SidePanel() {
       await request("record.save", { name: recordName() })
       await refresh()
       await loadMacros()
-      startButton?.focus()
+      focusStartControl()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -373,11 +369,14 @@ function RecordSection(props: {
   const d = () => props.direct
   const phase = () => d()?.phase ?? "idle"
   const target = () => d()?.target
+  const targetLabel = () => recordingTargetLabel(target())
   const draft = () => d()?.draft
+  const announcement = () => recordingAnnouncement(d())
   const busy = (method: string) => props.busy === method
   const working = () => props.busy !== ""
   return (
     <section class="macro-record" aria-label="Ghi macro trực tiếp">
+      <p class="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement()}</p>
       <Show when={phase() === "idle" && !draft()}>
         <div class="macro-record-row">
           <Button ref={(el: HTMLButtonElement) => props.startButtonRef(el)} variant="neutral" onClick={() => props.onStart()} disabled={working()}>
@@ -387,20 +386,20 @@ function RecordSection(props: {
         </div>
       </Show>
       <Show when={phase() === "starting"}>
-        <p class="macro-progress" role="status">Đang kết nối recorder trên tab{target() ? ` “${target()!.title}”` : ""}…</p>
+        <p class="macro-progress">Đang kết nối recorder trên tab{targetLabel() ? ` “${targetLabel()}”` : ""}…</p>
         <div class="macro-actions">
           <Button ref={(el: HTMLButtonElement) => props.stopButtonRef(el)} variant="neutral" onClick={() => props.onDiscard()} disabled={working()}>Bỏ</Button>
         </div>
       </Show>
       <Show when={phase() === "recording"}>
-        <p class="macro-progress" role="status">Đang ghi · {d()?.stepCount ?? 0} bước{target() ? ` · ${target()!.title}` : ""}</p>
+        <p class="macro-progress">Đang ghi · {d()?.stepCount ?? 0} bước{targetLabel() ? ` · ${targetLabel()}` : ""}</p>
         <div class="macro-actions">
           <Button ref={(el: HTMLButtonElement) => props.stopButtonRef(el)} variant="neutral" onClick={() => props.onStop()} disabled={working()}>Dừng</Button>
           <Button variant="ghost" onClick={() => props.onDiscard()} disabled={working()}>Bỏ bản ghi</Button>
         </div>
       </Show>
       <Show when={phase() === "reconnecting"}>
-        <p class="macro-progress" role="status">Đang nối lại trên cùng tab{target() ? ` “${target()!.title}”` : ""}…</p>
+        <p class="macro-progress">Đang nối lại trên cùng tab{targetLabel() ? ` “${targetLabel()}”` : ""}…</p>
         <div class="macro-actions">
           <Button ref={(el: HTMLButtonElement) => props.stopButtonRef(el)} variant="neutral" onClick={() => props.onStop()} disabled={working()}>Dừng</Button>
         </div>
@@ -408,13 +407,14 @@ function RecordSection(props: {
       <Show when={draft()}>
         {(current) => (
           <>
+            <p class="macro-record-target">Tab đã ghi: {targetLabel() ?? "Không xác định"}</p>
             <Show when={current().state === "interrupted"}>
-              <p class="macro-warning" role="status">
+              <p class="macro-warning">
                 Ghi bị gián đoạn{d()?.reason ? `: ${d()?.reason}` : ""} — bản ghi giữ lại phần đã ghi được.
               </p>
             </Show>
             <Show when={current().stepCount === 0}>
-              <p class="macro-progress" role="status">Chưa ghi được bước nào.</p>
+              <p class="macro-progress">Chưa ghi được bước nào.</p>
               <div class="macro-actions">
                 <Button ref={(el: HTMLButtonElement) => props.restartButtonRef(el)} variant="neutral" onClick={() => props.onRestart()} disabled={working()}>
                   {busy("record.restart") ? "Đang bắt đầu…" : "Ghi lại"}

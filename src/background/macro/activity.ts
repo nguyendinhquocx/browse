@@ -16,13 +16,14 @@ let globalHolder: MacroActivityMode | undefined
 // Pure unit consumers (for example the relay harness) do not represent a worker boot. index.ts opens the
 // fail-closed gate synchronously before constructing the relay in the real extension worker.
 let recovery = false
-type TabOwner = "direct-recording" | "agent-command"
+type TabOwner = "direct-recording" | "macro-replay" | "agent-command"
 type TabLock = { owner: TabOwner; count: number }
 const tabLocks = new Map<number, TabLock>()
 
 /** The direct-recording target while a session is live (start accepted until stop/discard/interrupted), so the
  * toolbar badge, the lend guard and the agent-command guard all answer from one place. */
 let directTarget: { tabId: number; sessionId: string } | undefined
+let replayTargetTabId: number | undefined
 
 export function beginRecovery(): void {
   recovery = true
@@ -76,13 +77,21 @@ export function globalBlockedReason(): string | undefined {
 
 /** Takes the per-tab owner lock synchronously; one owner per tab. */
 export function reserveTab(tabId: number, mode: MacroActivityMode): void {
-  if (tabLocks.has(tabId)) throw new Error(`Tab này đang được ${tabLocks.get(tabId)!.owner === "direct-recording" ? "ghi macro" : "dùng bởi lệnh agent"}`)
-  tabLocks.set(tabId, { owner: mode === "direct-recording" ? "direct-recording" : "agent-command", count: 1 })
+  const owner: TabOwner = mode
+  if (tabLocks.has(tabId)) {
+    const current = tabLocks.get(tabId)!.owner
+    const name = current === "direct-recording" ? "ghi macro" : current === "macro-replay" ? "replay macro" : "lệnh agent"
+    throw new Error(`Tab này đang được dùng cho ${name}`)
+  }
+  tabLocks.set(tabId, { owner, count: 1 })
+  if (mode === "macro-replay") replayTargetTabId = tabId
 }
 
 export function releaseTab(tabId: number, mode: MacroActivityMode): void {
   const lock = tabLocks.get(tabId)
-  if (lock?.owner === (mode === "direct-recording" ? "direct-recording" : "agent-command")) tabLocks.delete(tabId)
+  if (lock?.owner !== mode) return
+  tabLocks.delete(tabId)
+  if (mode === "macro-replay" && replayTargetTabId === tabId) replayTargetTabId = undefined
 }
 
 export function tabHolderOf(tabId: number): TabOwner | undefined {
@@ -95,8 +104,11 @@ export function reserveAgentTab(tabId: number): { release: () => void } | { reas
   if (recovery) return { reason: recoveryPendingReason() }
   if (globalHolder === "direct-recording" && !directTarget)
     return { reason: "Browse đang chốt tab đích cho một bản ghi mới; thử lại sau một lát" }
+  if (globalHolder === "macro-replay" && replayTargetTabId === undefined)
+    return { reason: "Browse đang mở tab replay; thử lại sau một lát" }
   const current = tabLocks.get(tabId)
   if (current?.owner === "direct-recording") return { reason: "tab này đang được ghi macro trực tiếp" }
+  if (current?.owner === "macro-replay") return { reason: "tab này đang chạy một macro replay" }
   if (current) current.count++
   else tabLocks.set(tabId, { owner: "agent-command", count: 1 })
   let released = false
@@ -117,7 +129,11 @@ export function tabBlockedReason(tabId: number): string | undefined {
   if (recovery) return recoveryPendingReason()
   if (globalHolder === "direct-recording" && !directTarget)
     return "Browse đang chốt tab đích cho một bản ghi mới; thử lại sau một lát"
-  if (tabLocks.get(tabId)?.owner === "direct-recording") return "tab này đang được ghi macro trực tiếp"
+  if (globalHolder === "macro-replay" && replayTargetTabId === undefined)
+    return "Browse đang mở tab replay; thử lại sau một lát"
+  const owner = tabLocks.get(tabId)?.owner
+  if (owner === "direct-recording") return "tab này đang được ghi macro trực tiếp"
+  if (owner === "macro-replay") return "tab này đang chạy một macro replay"
   return undefined
 }
 
