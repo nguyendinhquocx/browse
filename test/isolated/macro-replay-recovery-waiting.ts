@@ -79,4 +79,3 @@ describe("MacroReplay recovery while waiting for redacted input", () => {
     expect(MacroActivity.tabHolderOf(tabId)).toBeUndefined()
   })
 })
-
