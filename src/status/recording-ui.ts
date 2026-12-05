@@ -11,6 +11,19 @@ export function recordingTargetLabel(target?: RecordingTargetIdentity): string |
   return !title || title.toLowerCase() === host.toLowerCase() ? host : `${title} · ${host}`
 }
 
+/** UX contract for the Ghi status row: live sessions show state + step count + the fixed target identity. */
+export function recordingStatusLine(state?: DirectState): string {
+  if (!state) return "Rảnh"
+  if (state.draft) return "Chờ xử lý bản ghi"
+  if (state.phase === "starting") return "Đang bắt đầu"
+  if (state.phase === "recording" || state.phase === "reconnecting") {
+    const verb = state.phase === "recording" ? "Đang ghi" : "Đang nối lại"
+    const target = recordingTargetLabel(state.target)
+    return `${verb} · ${state.stepCount} bước${target ? ` · ${target}` : ""}`
+  }
+  return "Rảnh"
+}
+
 /** Live announcement changes only when state/target changes, never when the polled step count increments. */
 export function recordingAnnouncement(state?: DirectState): string {
   if (!state) return ""

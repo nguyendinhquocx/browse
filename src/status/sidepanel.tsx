@@ -5,7 +5,7 @@ import { macroFromJson, type MacroRecord, type MacroRecordStatus } from "../agen
 import type { DirectState } from "../background/macro/recording"
 import { applyColorScheme, createRelay } from "./ui"
 import { visibleReplay } from "./replay-state"
-import { focusConnected, recordingAnnouncement, recordingTargetLabel } from "./recording-ui"
+import { focusConnected, recordingAnnouncement, recordingStatusLine, recordingTargetLabel } from "./recording-ui"
 import "./pages.css"
 import "./macros.css"
 
@@ -144,14 +144,11 @@ function SidePanel() {
   const relayState = () => relay.state()?.status === "connected" ? "connected" : "disconnected"
   const relayLabel = () => relayState() === "connected" ? "Đã kết nối" : "Đã ngắt kết nối"
   // The Ghi row describes the owner's direct recorder; an active agent recording takes the row instead (its
-  // state is separate — a relay unknown/offline never becomes a direct error).
+  // state is separate — a relay unknown/offline never becomes a direct error). Live phases carry the fixed target
+  // identity so the owner can see the recorder stayed on its starting tab (UX contract: state + count + target).
   const ghiLabel = () => {
     if (recording()?.state === "active") return "Agent đang ghi"
-    const d = direct()
-    if (d?.phase === "recording" || d?.phase === "reconnecting") return `Đang ghi · ${d.stepCount} bước`
-    if (d?.phase === "starting") return "Đang bắt đầu"
-    if (d?.draft) return "Chờ xử lý bản ghi"
-    return "Rảnh"
+    return recordingStatusLine(direct())
   }
   const replayLabel = () => {
     const state = currentReplay()?.status
