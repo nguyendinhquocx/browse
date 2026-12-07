@@ -7,17 +7,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
-use browse_core::{TabOptions, TabState};
+use browse_core::{TabOptions, TabState, TargetId};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::domain;
+use crate::drivers::DirectPlacement;
 use crate::observe::{rules, url_allowed};
 use crate::link::{Link, RpcError};
 use crate::protocol::{CAPABILITY_TAB_PAGES, CAPABILITY_TAB_RELEASE, CAPABILITY_TAB_WINDOWS};
-
-/// Why newWindow and windowOf don't work in a directly driven browser.
-const DIRECT_WINDOWS: &str = "newWindow and windowOf work in browsers browse reaches through its extension, not in a directly driven one (Firefox); open the tab without them.";
 use crate::relay::{KnownOwner, Owner, Relay, Tab};
 use crate::rlog;
 use crate::protocol::short_url;
@@ -147,6 +145,9 @@ pub(crate) fn real_url(url: &str) -> bool {
     !url.is_empty() && !url.starts_with("about:")
 }
 
+/// A direct browser's tabs to ask about: relay id and the browser's own target id.
+type DirectEntryTabs = (Arc<crate::relay::DriverEntry>, Vec<(i64, TargetId)>);
+
 /// A browser's tabs to ask about: (relay id, the browser's own id).
 type LinkTabs = (Arc<Link>, Vec<(i64, i64)>);
 
@@ -194,6 +195,9 @@ impl Relay {
         let fresh_popup = matches!(attach.kind, AttachKind::Fresh { fresh_popup: true, .. } | AttachKind::Reattach { fresh_popup: true, .. });
         let limit = Some(if matches!(attach.kind, AttachKind::Inventory { .. }) { INVENTORY_TIMEOUT } else { ATTACH_TIMEOUT });
         let link = self.st().browser_tab(tab).map(|(link, _)| link).ok_or_else(|| anyhow!(crate::protocol::NOT_CONNECTED))?;
+        if matches!(attach.kind, AttachKind::Reattach { .. }) {
+            self.announce_reattach(tab);
+        }
         if !already_attached {
             let params = if fresh_popup { json!({ "agent": true }) } else { json!({}) };
             self.ext_tab(tab, "debugger.attach", params).await?;
@@ -293,6 +297,15 @@ impl Relay {
         Ok(tab)
     }
 
+    /// Tells what listens to a tab's events that its debugger is being attached again: the new attachment starts with
+    /// no domains enabled, so a network or console capture would otherwise stay active and silently see nothing.
+    fn announce_reattach(&self, tab: i64) {
+        let st = self.st();
+        let Some(ext) = st.tabs.get(&tab).and_then(Tab::extension) else { return };
+        let event = browse_cdp::CdpEvent { method: browse_cdp::DEBUGGER_REATTACHED.into(), params: json!({}), session_id: None };
+        let _ = ext.events.send(event);
+    }
+
     /// Who owned a tab before it was announced again: the same browser's reconnect, or (only for a tab the extension
     /// says an agent opened) the previous relay's tab registry.
     fn restored_owner(&self, link: &Link, target_id: &str, reclaim_held: bool) -> Option<PriorTab> {
@@ -370,14 +383,38 @@ impl Relay {
         Ok(())
     }
 
-    /// The browser window each of `tabs` is in now, from extensions that can say (CAPABILITY_TAB_WINDOWS), by relay
-    /// tab id. A browser that doesn't answer in time leaves its tabs out.
+    /// The browser window each of `tabs` is in now, by relay tab id: from extensions that can say
+    /// (CAPABILITY_TAB_WINDOWS), and from directly driven browsers (their `target_windows`). A browser that doesn't
+    /// answer in time leaves its tabs out.
     pub async fn tab_windows(&self, tabs: &[i64]) -> HashMap<i64, i64> {
-        self.ask_tabs(tabs, CAPABILITY_TAB_WINDOWS, "tabs.windows", "windows")
+        let mut windows: HashMap<i64, i64> = self
+            .ask_tabs(tabs, CAPABILITY_TAB_WINDOWS, "tabs.windows", "windows")
             .await
             .into_iter()
             .filter_map(|(tab, window)| window.as_i64().map(|window| (tab, window)))
-            .collect()
+            .collect();
+        let mut by_entry: HashMap<String, DirectEntryTabs> = HashMap::new();
+        {
+            let st = self.st();
+            for &tab in tabs {
+                let Some(entry) = st.tabs.get(&tab) else { continue };
+                let Some(direct) = entry.direct() else { continue };
+                by_entry
+                    .entry(direct.entry.key.clone())
+                    .or_insert_with(|| (direct.entry.clone(), Vec::new()))
+                    .1
+                    .push((tab, TargetId::from(entry.target_id.as_str())));
+            }
+        }
+        let asks = by_entry.into_values().map(|(entry, tabs)| async move {
+            let targets: Vec<TargetId> = tabs.iter().map(|(_, target)| target.clone()).collect();
+            let found = crate::drivers::direct_target_windows(&entry, &targets).await.unwrap_or_default();
+            tabs.into_iter()
+                .filter_map(|(tab, target)| found.get(&target).map(|window| (tab, entry.window_id(window))))
+                .collect::<Vec<_>>()
+        });
+        windows.extend(futures_util::future::join_all(asks).await.into_iter().flatten());
+        windows
     }
 
     /// The url and title Chrome's tab list shows for each of `tabs`, from extensions that can say
@@ -459,22 +496,56 @@ impl Relay {
             bail!("Give newWindow or windowOf, not both.");
         }
         let placed = new_window || window_of.is_some();
-        let direct_opener = opener.and_then(|o| self.st().tabs.get(&o).and_then(Tab::direct).map(|d| d.entry.clone()));
-        if let Some(entry) = direct_opener {
-            return self.create_tab_direct(entry, Some(url), &options, opener, chosen).await;
-        }
         // windowOf names a tab: the new one goes in its browser, beside it.
-        let beside = match &window_of {
+        let named_tab = match &window_of {
             Some(named) => {
                 let tab = match browse_core::tab_argument(&json!(named))? {
                     browse_core::TabArg::Id(tab) => tab,
                     browse_core::TabArg::Chosen(chosen) => self.resolve_chosen_tab(&chosen)?,
                 };
-                if self.st().tabs.get(&tab).is_some_and(Tab::is_direct) {
-                    bail!("{}", DIRECT_WINDOWS);
+                Some((named.to_string(), tab))
+            }
+            None => None,
+        };
+        let direct_opener = opener.and_then(|o| self.st().tabs.get(&o).and_then(Tab::direct).map(|d| d.entry.clone()));
+        if let Some(entry) = direct_opener {
+            let placement = if new_window {
+                DirectPlacement::NewWindow
+            } else if let Some((named, tab)) = &named_tab {
+                match self.direct_tab_of(*tab) {
+                    Some((beside, target)) if beside.key == entry.key => DirectPlacement::Beside(TargetId::from(target)),
+                    Some(_) => bail!("windowOf: tab {named} is in another browser than {}.", entry.name),
+                    None if *tab >= crate::relay::DIRECT_TAB_BASE => bail!("The tab named for the window is gone or in a window tabs can't open in"),
+                    None => bail!("windowOf: tab {named} isn't in {}; a tab opened from one of its tabs stays in that browser.", entry.name),
                 }
-                let known = self.st().tabs.get(&tab).is_some_and(|t| !t.closing);
-                let Some((link, local)) = self.st().browser_tab(tab).filter(|_| known) else {
+            } else {
+                DirectPlacement::Auto
+            };
+            return self
+                .create_tab_direct_placed(entry, Some(url), &options, opener, chosen, placement, crate::settings::agent_window_override())
+                .await;
+        }
+        // windowOf naming a direct tab goes in that tab's browser, beside it.
+        if let Some((named, tab)) = &named_tab {
+            match self.direct_tab_of(*tab) {
+                Some((entry, target)) => {
+                    if let Some(wanted) = options.browser.as_deref()
+                        && self.st().driver_by_name(wanted).is_none_or(|named| named.key != entry.key)
+                    {
+                        bail!("windowOf: tab {named} is in another browser than {wanted}.");
+                    }
+                    return self
+                        .create_tab_direct_placed(entry, Some(url), &options, opener, chosen, DirectPlacement::Beside(TargetId::from(target)), crate::settings::agent_window_override())
+                        .await;
+                }
+                None if *tab >= crate::relay::DIRECT_TAB_BASE => bail!("The tab named for the window is gone or in a window tabs can't open in"),
+                None => {}
+            }
+        }
+        let beside = match &named_tab {
+            Some((named, tab)) => {
+                let known = self.st().tabs.get(tab).is_some_and(|t| !t.closing);
+                let Some((link, local)) = self.st().browser_tab(*tab).filter(|_| known) else {
                     bail!("windowOf: tab {named} isn't one of your tabs or a lent one; `tabs` lists them.");
                 };
                 Some((link, local))
@@ -494,10 +565,10 @@ impl Relay {
             (None, None) => match self.target_for(options.browser.as_deref()).await? {
                 crate::browser::BrowserRef::Extension(link) => link,
                 crate::browser::BrowserRef::Direct(entry) => {
-                    if placed {
-                        bail!("{}", DIRECT_WINDOWS);
-                    }
-                    return self.create_tab_direct(entry, Some(url), &options, opener, chosen).await;
+                    let placement = if new_window { DirectPlacement::NewWindow } else { DirectPlacement::Auto };
+                    return self
+                        .create_tab_direct_placed(entry, Some(url), &options, opener, chosen, placement, crate::settings::agent_window_override())
+                        .await;
                 }
             },
         };
