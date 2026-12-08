@@ -29,6 +29,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 mod drivers_tests;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
+#[path = "surface_tests.rs"]
+mod surface_tests;
 
 struct Harness {
     handle: RelayHandle,
@@ -514,32 +516,6 @@ async fn serves_the_tool_api_behind_the_token() {
     assert!(listed.get("currentSession").is_none() && listed.get("sessions").is_none(), "{listed}");
     let (_, tabs) = http(port, "POST", "/tools/call", Some(&token), Some(json!({ "name": "tabs", "arguments": {} }))).await;
     assert_eq!(text(&tabs), json!({ "tabs": [] }));
-}
-
-/// The relay picks a client's tools and instructions by the name the MCP proxy forwards.
-#[tokio::test]
-async fn the_client_name_decides_tools_and_instructions() {
-    if std::env::var_os("OPENCODE_BROWSER_TOOLS").is_some() {
-        return;
-    }
-    let h = harness().await;
-    let port = h.handle.port();
-    let auth = format!("Bearer {}", h.handle.token());
-    let get = |path: &'static str, client: &'static str| {
-        let auth = auth.clone();
-        async move {
-            let headers = [("Authorization", auth.as_str()), (browse_core::CLIENT_HEADER, client)];
-            crate::client::request(port, "GET", path, &headers, None, Duration::from_secs(5)).await.unwrap().json().unwrap()
-        }
-    };
-    let names = |tools: Value| tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    // This registry has no execute tool; the execute surface keeps status and tabs.
-    assert_eq!(names(get("/tools", "claude-code").await), ["status", "tabs"]);
-    assert!(names(get("/tools", "opencode").await).contains(&"handoff".to_string()));
-    let plain = get("/instructions", "opencode").await;
-    assert!(plain["instructions"].as_str().unwrap().contains("Pass that `tab` to every other tool"), "{plain}");
-    let scripted = get("/instructions", "cursor").await;
-    assert!(scripted["instructions"].as_str().unwrap().contains("execute"), "{scripted}");
 }
 
 #[tokio::test]
@@ -1703,6 +1679,17 @@ async fn a_cancelled_call_stops() {
     assert!(stopped.is_error && text(&stopped).contains("cancelled"), "{}", text(&stopped));
     eventually("the card to come down", || !relay.st().handoffs.contains_key(&tab)).await;
     eventually("the tab to go idle", || !relay.st().tab_busy(tab)).await;
+
+    // The client went away: dropping the route future stops the call and frees the tab without waiting for a sweep.
+    let dropped = {
+        let relay = relay.clone();
+        let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30 }));
+        tokio::spawn(async move { crate::serve::call_tool_keyed(&relay, call, None, None).await })
+    };
+    eventually("the handoff", || relay.st().handoffs.contains_key(&tab)).await;
+    dropped.abort();
+    eventually("the call to end", || relay.st().calls.running.is_empty() && relay.inflight.lock().unwrap().is_empty()).await;
+    eventually("the card to come down", || !relay.st().handoffs.contains_key(&tab)).await;
 
     // The cancel won the race: the call stops as soon as it starts, and its key is used up.
     let (_, early) = http(port, "POST", "/tools/cancel", Some(&token), Some(json!({ "call": "key-2" }))).await;
