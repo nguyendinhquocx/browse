@@ -34,10 +34,14 @@
   const nextFrame = () => new Promise((resolve) => {
     // A hidden tab may never run animation frames; a timer keeps the check from hanging.
     let done = false
-    const finish = () => { if (!done) { done = true; resolve() } }
+    const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve() } }
+    const timer = setTimeout(finish, 120)
     requestAnimationFrame(finish)
-    setTimeout(finish, 120)
   })
+  // Unthrottled macrotask turn for hidden tabs (where Chrome pauses rAF and clamps setTimeout to ~1 Hz).
+  const nextTask = () => typeof MessageChannel === "function"
+    ? new Promise((resolve) => { const ch = new MessageChannel(); ch.port1.onmessage = () => resolve(); ch.port2.postMessage(null) })
+    : Promise.resolve()
   // The text a selector value asks for: a quoted string, /regex/flags (its literal characters), or bare text.
   const selectorText = (value) => {
     const raw = value.trim()
@@ -99,6 +103,44 @@
       resolve(null)
     }, 120)
   })
+  const CLIP_OVERFLOW = /^(auto|scroll|hidden|clip)$/
+  // Synchronous full-visibility check used when the tab is hidden (IntersectionObserver stalls on background tabs).
+  const isFullyVisibleInViewport = (element) => {
+    if (window !== window.top) return false
+    const vw = document.documentElement.clientWidth || innerWidth
+    const vh = document.documentElement.clientHeight || innerHeight
+    const rect = element.getBoundingClientRect()
+    if (rect.width <= 0 && rect.height <= 0) return false
+    if (rect.top < -0.5 || rect.left < -0.5 || rect.bottom > vh + 0.5 || rect.right > vw + 0.5) return false
+    const rootClipsBody = getComputedStyle(document.documentElement).overflowY !== "visible"
+    let cur = element
+    while (cur) {
+      if (getComputedStyle(cur).position === "fixed") break
+      const root = cur.getRootNode?.()
+      const parent = cur.parentElement || (root && root.nodeType === 11 ? root.host : null)
+      if (!parent || parent === document.documentElement) break
+      if (parent !== document.body || rootClipsBody) {
+        const style = getComputedStyle(parent)
+        const clipX = CLIP_OVERFLOW.test(style.overflowX) || CLIP_OVERFLOW.test(style.overflow)
+        const clipY = CLIP_OVERFLOW.test(style.overflowY) || CLIP_OVERFLOW.test(style.overflow)
+        if (clipX || clipY) {
+          const cr = parent.getBoundingClientRect()
+          if (clipX) {
+            const left = cr.left + parent.clientLeft
+            const right = left + parent.clientWidth
+            if (rect.left < left - 0.5 || rect.right > right + 0.5) return false
+          }
+          if (clipY) {
+            const top = cr.top + parent.clientTop
+            const bottom = top + parent.clientHeight
+            if (rect.top < top - 0.5 || rect.bottom > bottom + 0.5) return false
+          }
+        }
+      }
+      cur = parent
+    }
+    return true
+  }
   const rectOf = (element) => {
     const r = element.getBoundingClientRect()
     return { x: r.left, y: r.top, width: r.width, height: r.height }
@@ -460,19 +502,31 @@
         const target = this.inj.retarget(element, "no-follow-label")
         if (!target) return "notconnected"
         let last = rectOf(target)
-        for (let count = 0; count < 2; count++) {
-          await nextFrame()
+        if (document.visibilityState === "visible") {
+          for (let count = 0; count < 2; count++) {
+            await nextFrame()
+            if (!target.isConnected) return "notconnected"
+            const now = rectOf(target)
+            if (now.x !== last.x || now.y !== last.y || now.width !== last.width || now.height !== last.height) return "stable"
+            last = now
+          }
+        } else {
+          // Chrome pauses rAF and clamps setTimeout to ~1 Hz on hidden tabs; yield one unthrottled task instead.
+          await nextTask()
           if (!target.isConnected) return "notconnected"
           const now = rectOf(target)
           if (now.x !== last.x || now.y !== last.y || now.width !== last.width || now.height !== last.height) return "stable"
-          last = now
         }
       }
       return "ok"
     },
     // Centers the element unless it is already fully in view (clipping scroll containers and iframes included).
     async scrollIntoView(element) {
-      if (document.visibilityState === "visible" && (await viewportRatio(element)) === 1) return
+      if (document.visibilityState === "visible") {
+        if ((await viewportRatio(element)) === 1) return
+      } else if (isFullyVisibleInViewport(element)) {
+        return
+      }
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
     },
     // A point inside the element in this frame's viewport coordinates, or null when it has no box in the viewport.
@@ -490,11 +544,11 @@
         const right = Math.min(rect.right, viewport.width)
         const bottom = Math.min(rect.bottom, viewport.height)
         if (right - left >= 1 && bottom - top >= 1) {
-          return { x: (left + right) / 2, y: (top + bottom) / 2, inViewport: true, viewport }
+          return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, inViewport: true, viewport }
         }
       }
       const rect = rects[0]
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, inViewport: false, viewport }
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, width: rect.width, height: rect.height, inViewport: false, viewport }
     },
     rect(element) {
       return rectOf(element)
@@ -567,6 +621,16 @@
       const target = this.inj.retarget(element, "follow-label") || element
       if (!(target instanceof HTMLInputElement)) return false
       return target.type.toLowerCase() === "password" || /one-time-code|password/.test(target.autocomplete || "")
+    },
+    // Whether human-mode fill should type key-by-key instead of insertText: login, credential, email and OTP fields.
+    isLoginField(element) {
+      const target = this.inj.retarget(element, "follow-label") || element
+      if (!(target instanceof HTMLInputElement)) return false
+      const type = target.type.toLowerCase()
+      if (type === "password" || type === "email") return true
+      if (type !== "" && type !== "text" && type !== "tel" && type !== "search" && type !== "url" && type !== "number") return false
+      const auto = (target.autocomplete || "").toLowerCase()
+      return /\b(username|email|one-time-code|current-password|new-password)\b/.test(auto) || auto.includes("password")
     },
     optionLabels(element) {
       const select = this.inj.retarget(element, "follow-label")
@@ -764,6 +828,21 @@
     // Resolves with { epoch } once the document (text included) has not changed for `quietMs`, or after `maxMs` at
     // most. It keeps counting changes until the next capture, which reports the epoch it ran at.
     domQuiet(quietMs, maxMs) {
+      if (document.visibilityState !== "visible") {
+        // On a hidden tab without focus emulation, Chrome throttles setTimeout to ~1 Hz. Arm the tail observer and
+        // let the Rust settle loop wait out quietMs using an unthrottled sleep instead.
+        if (dom.tail) {
+          if (dom.tail.takeRecords().length) dom.epoch++
+          clearTimeout(dom.timer)
+          dom.timer = setTimeout(domEpoch, 5000)
+        } else {
+          const observer = new MutationObserver(() => { dom.epoch++ })
+          observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true })
+          dom.tail = observer
+          dom.timer = setTimeout(domEpoch, 5000)
+        }
+        return Promise.resolve({ epoch: dom.epoch, hidden: true })
+      }
       domEpoch()
       return new Promise((resolve) => {
         let finished = false
