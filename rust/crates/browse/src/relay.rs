@@ -304,19 +304,29 @@ fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
     }
 }
 
-#[cfg(windows)]
-fn detach_flags(command: &mut Command, breakaway: bool) {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x8;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Win32 creation flags for the detached background relay.
+///
+/// Uses `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` (+ optional `CREATE_BREAKAWAY_FROM_JOB`) and deliberately omits
+/// `DETACHED_PROCESS`. Per Microsoft's `CreateProcess` documentation, `CREATE_NO_WINDOW` is ignored when combined with
+/// `DETACHED_PROCESS`, leaving the relay without any console so its console children allocate fresh visible terminal
+/// windows. `CREATE_NO_WINDOW` alone gives the relay an invisible console that descendants inherit, while
+/// `CREATE_NEW_PROCESS_GROUP` isolates it from parent Ctrl+C signals (matching `cli/src/relay/windows-launch.ts`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_detach_flags(breakaway: bool) -> u32 {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    let mut flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    let mut flags = CREATE_NEW_PROCESS_GROUP | browse_core::sys::CREATE_NO_WINDOW;
     if breakaway {
         flags |= CREATE_BREAKAWAY_FROM_JOB;
     }
+    flags
+}
+
+#[cfg(windows)]
+fn detach_flags(command: &mut Command, breakaway: bool) {
+    use std::os::windows::process::CommandExt;
     // Calling this again overwrites the flags, so the retry drops only breakaway.
-    command.creation_flags(flags);
+    command.creation_flags(windows_detach_flags(breakaway));
 }
 
 fn send(method: &str, path: &str, extra: &[(&str, &str)], body: Option<&[u8]>, timeout: Option<Duration>) -> Result<http::Response, http::Error> {
@@ -441,6 +451,15 @@ pub fn show_tab(tab: Option<&str>) -> anyhow::Result<Option<(u16, Value)>> {
     Ok(Some((response.status, serde_json::from_slice(&response.body).unwrap_or(Value::Null))))
 }
 
+/// Updates the running relay's preferred browser live without restarting it (the relay also persists `config.json`).
+/// Returns `Ok(None)` when no relay is running, or `Ok(Some(saved))` when the running relay applied the change.
+pub fn set_preferred_browser(browser: Option<&str>) -> anyhow::Result<Option<Option<String>>> {
+    let Probe::Running(_) = probe() else { return Ok(None) };
+    let body = serde_json::to_vec(&serde_json::json!({ "preferredBrowser": browser }))?;
+    let answer = authorized("POST", "/config", &[], Some(&body), Some(Duration::from_secs(10)))?;
+    Ok(Some(answer.get("preferredBrowser").and_then(Value::as_str).map(str::to_owned)))
+}
+
 /// Drops a revoked browser's connection right away.
 pub fn drop_browser(key: &str) {
     if let Probe::Running(_) = probe() {
@@ -514,38 +533,29 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn scoped_detects_exec_into_target_and_rejects_script_and_timeout() {
-        use std::os::unix::fs::PermissionsExt;
         let sleep_bin = browse_core::sys::on_path("sleep").expect("sleep on PATH");
         // Use this test binary as a distinct-inode target for negative cases: on distros with
         // multi-call coreutils (e.g. uutils/busybox), `sleep` and `false` share one inode.
         let self_bin = std::env::current_exe().expect("current_exe");
-        let dir = std::env::temp_dir().join(format!("browse-scope-test-{}", browse_core::rand::random_hex(6)));
-        std::fs::create_dir_all(&dir).unwrap();
 
+        // Run `/bin/sh -c` rather than writing temp executable scripts: a parallel test's `fork()` on Linux can
+        // inherit our writable fd before `exec()` and make executing a freshly-written script fail with ETXTBSY.
         // 1. Success: shell launcher execs into `sleep` (distinct inode -> positive dev+ino match).
-        let exec_script = dir.join("exec-sleep");
-        std::fs::write(&exec_script, format!("#!/bin/sh\nexec '{}' 30\n", sleep_bin.display())).unwrap();
-        std::fs::set_permissions(&exec_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut ok_cmd = Command::new(&exec_script);
-        ok_cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd.args(["-c", "exec \"$1\" 30", "sh"]).arg(&sleep_bin).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let mut child = scoped(ok_cmd, &sleep_bin, Duration::from_secs(2)).expect("exec into target detected");
         let _ = child.kill();
         let _ = child.wait();
 
         // 2. Script launcher that fails late: exe is /bin/sh (not the launcher AND not the target), so must return None.
-        let fail_script = dir.join("fake-systemd-run");
-        std::fs::write(&fail_script, "#!/bin/sh\nsleep 0.15\nexit 1\n").unwrap();
-        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut script_cmd = Command::new(&fail_script);
-        script_cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut script_cmd = Command::new("/bin/sh");
+        script_cmd.args(["-c", "sleep 0.15; exit 1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         assert!(scoped(script_cmd, &self_bin, Duration::from_secs(2)).is_none(), "failing script must not look started");
 
         // 3. Timeout: launcher (`sleep`) never execs target (`self_bin`), gets killed and reaped cleanly.
         let mut slow_cmd = Command::new(&sleep_bin);
         slow_cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         assert!(scoped(slow_cmd, &self_bin, Duration::from_millis(100)).is_none(), "timed-out launcher falls back");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -573,6 +583,24 @@ mod tests {
         assert!(matches!(answer(503, br#"{"error":"OpenCode Browser relay is starting","code":"relay-starting"}"#), Answer::Starting));
         // Another program's 503 is foreign: it holds the port, so an unpinned relay moves on rather than waiting.
         assert!(matches!(answer(503, br#"{"error":"unavailable"}"#), Answer::Other));
+    }
+
+    #[test]
+    fn windows_relay_detach_flags_never_combine_detached_process_with_create_no_window() {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const CREATE_NO_WINDOW: u32 = browse_core::sys::CREATE_NO_WINDOW;
+
+        for breakaway in [false, true] {
+            let flags = windows_detach_flags(breakaway);
+            assert_ne!(flags & CREATE_NO_WINDOW, 0, "CREATE_NO_WINDOW must be set");
+            assert_ne!(flags & CREATE_NEW_PROCESS_GROUP, 0, "CREATE_NEW_PROCESS_GROUP must be set");
+            assert_eq!(flags & DETACHED_PROCESS, 0, "DETACHED_PROCESS causes Windows to ignore CREATE_NO_WINDOW");
+            assert_eq!(flags & CREATE_NEW_CONSOLE, 0, "CREATE_NEW_CONSOLE causes Windows to ignore CREATE_NO_WINDOW");
+            assert_eq!(flags & CREATE_BREAKAWAY_FROM_JOB != 0, breakaway);
+        }
     }
 }
 

@@ -225,11 +225,9 @@ pub fn add_to_path(dir: &Path) -> Option<String> {
     }
     if cfg!(windows) {
         let script = "$p=[Environment]::GetEnvironmentVariable('Path','User'); if (($p -split ';') -notcontains $env:BROWSE_DIR) { [Environment]::SetEnvironmentVariable('Path', ($(if ($p) { \"$p;\" }) + $env:BROWSE_DIR), 'User') }";
-        let ok = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("BROWSE_DIR", dir)
-            .status()
-            .is_ok_and(|s| s.success());
+        let mut command = std::process::Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", script]).env("BROWSE_DIR", dir);
+        let ok = browse_core::sys::no_window(&mut command).status().is_ok_and(|s| s.success());
         return ok.then(|| "Windows user PATH".into());
     }
     let (candidates, line) = path_line(dir);
@@ -563,13 +561,23 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
             if let Some(next) = status.get("nextStep").and_then(Value::as_str) {
                 println!("           {next}");
             }
+            if let Some(preferred) = status.get("preferredBrowser").and_then(Value::as_str) {
+                println!("Preferred: {preferred}");
+            }
             for browser in status.get("browsers").and_then(Value::as_array).into_iter().flatten() {
                 let text = |k: &str| browser.get(k).and_then(Value::as_str).unwrap_or("?").to_owned();
-                let default = if browser["default"] == true { ", default" } else { "" };
+                let mut tags = Vec::new();
+                if browser["default"] == true {
+                    tags.push("default");
+                }
+                if browser["preferred"] == true {
+                    tags.push("preferred");
+                }
+                let suffix = if tags.is_empty() { String::new() } else { format!(", {}", tags.join(", ")) };
                 if browser["driver"] == "cdp-extension" {
-                    println!("Browser:   {} ({}){default}", text("name"), text("id"));
+                    println!("Browser:   {} ({}){suffix}", text("name"), text("id"));
                 } else {
-                    println!("Browser:   {}{default}", direct_line(browser));
+                    println!("Browser:   {}{suffix}", direct_line(browser));
                 }
             }
             let tabs = status.get("targets").and_then(Value::as_array);

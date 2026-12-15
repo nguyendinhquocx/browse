@@ -27,8 +27,12 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[path = "drivers_tests.rs"]
 mod drivers_tests;
+#[path = "ffext_tests.rs"]
+mod ffext_tests;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
+#[path = "preferred_tests.rs"]
+mod preferred_tests;
 #[path = "surface_tests.rs"]
 mod surface_tests;
 
@@ -2148,8 +2152,7 @@ async fn extension_tab_handoff_blocks_agent_input_and_focus_emulation() {
     let tab = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
     let driver = browser.tab_driver(tab).await.unwrap();
 
-    // Simulate an active (visible) tab with a prior call holding focus emulation before the handoff begins.
-    relay.set_tab_active(tab, true);
+    // Simulate a prior call holding focus emulation before the handoff begins.
     browser.set_busy(tab, "prior", true);
     relay.focus_for_call(tab).await;
     assert!(relay.st().tabs[&tab].is_focused());

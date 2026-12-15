@@ -4,6 +4,7 @@
 //! The binary runs `serve(ServeOptions::default(), tools)` with every crate's tools (this crate's from `tools()`).
 
 pub mod client;
+pub mod config;
 pub mod domain;
 pub mod firefox;
 pub mod guardrails;
@@ -23,6 +24,7 @@ mod cdp;
 mod demonstrate;
 mod drivers;
 mod extension;
+mod ffext;
 mod handoff_card;
 mod handshake;
 mod host;

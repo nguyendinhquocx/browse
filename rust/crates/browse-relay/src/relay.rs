@@ -50,9 +50,10 @@ pub struct ExtensionTab {
     pub events: broadcast::Sender<CdpEvent>,
     pub children: HashMap<String, Child>,
     pub suppressed: HashSet<String>,
-    /// Whether this tab is currently the active (visible) tab in its Chrome window, as reported by the extension.
-    pub active: bool,
     pub focused: bool,
+    /// Serializes `Emulation.setFocusEmulationEnabled` commands for this tab so a queued navigation re-assertion
+    /// cannot land after `release_focus` or a handoff disables focus emulation.
+    pub focus_lock: Arc<tokio::sync::Mutex<()>>,
     /// Chrome refuses every command for the tab while another extension's frame (a password manager's popup) is in
     /// it (cli/src/cdp/protected-frames.ts).
     pub protected_ui: bool,
@@ -77,8 +78,8 @@ impl ExtensionTab {
             events,
             children: HashMap::new(),
             suppressed: HashSet::new(),
-            active: false,
             focused: false,
+            focus_lock: Arc::new(tokio::sync::Mutex::new(())),
             protected_ui: false,
             protected_frames: HashSet::new(),
             unattachable: false,
@@ -121,8 +122,12 @@ pub struct DirectWindows {
     agent_window: Option<String>,
 }
 
+static NEXT_DRIVER_REG_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A browser the relay drives directly (`POST /drivers/connect`), next to the extension's links.
 pub struct DriverEntry {
+    /// Unique registration identity distinguishing replacement connections that share the same profile `key`.
+    pub(crate) reg_id: u64,
     /// Stable key (`driver:bidi:127.0.0.1:<port>`, or the caller's), which browsers.json and tabs' `link_key` use.
     pub key: String,
     /// The browser's id agents pass as `browser` (a slug of its base name, so an update doesn't rename it).
@@ -147,6 +152,7 @@ impl DriverEntry {
     pub fn new(key: String, id: String, name: String, version: Option<String>, endpoint: Option<String>, local: bool, driver: Arc<dyn browse_core::BrowserDriver>) -> Self {
         let info = driver.info();
         Self {
+            reg_id: NEXT_DRIVER_REG_ID.fetch_add(1, Ordering::Relaxed),
             key,
             id,
             name,
@@ -275,12 +281,6 @@ impl Tab {
 
     pub fn is_focused(&self) -> bool {
         self.extension().is_some_and(|ext| ext.focused)
-    }
-
-    /// Whether this extension tab may hold `Emulation.setFocusEmulationEnabled(true)`: either it is active
-    /// (visible) in its window, or the caller explicitly opted into `keepVisible` on an agent-owned tab.
-    pub fn allows_focus_emulation(&self) -> bool {
-        self.extension().is_some_and(|ext| ext.active || (self.options.keep_visible && self.owner == Owner::Relay))
     }
     pub fn add_warning(&mut self, warning: String) {
         if !self.warnings.contains(&warning) && self.warnings.len() < 10 {
@@ -503,8 +503,6 @@ pub struct State {
     next_presentation_epoch: u64,
     pub known: BTreeMap<String, KnownBrowser>,
     pub tabs: HashMap<i64, Tab>,
-    /// Latest `tabs.active` state observed per tab, including events arriving while `setup_tab` is in flight.
-    pub pending_active: HashMap<i64, bool>,
     pub calls: CallTracker,
     /// One handoff per tab.
     pub handoffs: HashMap<i64, Handoff>,
@@ -522,6 +520,9 @@ pub struct State {
     pub update_notice: Option<(String, String)>,
     /// `install` is polling for a browser to pair; the extension's probe hears `installWaiting` until then.
     pub install_waiting_until: Option<Instant>,
+    /// Preferred browser id or name from `config.json` (`preferredBrowser`): gets unnamed new tabs whenever it is
+    /// connected, falling back to another connected browser while offline and returning automatically on reconnect.
+    pub preferred_browser: Option<String>,
 }
 
 impl State {
@@ -535,9 +536,87 @@ impl State {
         self.links.iter().find(|l| l.key == key).cloned()
     }
 
-    /// The browser agents use when they don't name one: the first that connected and is ready.
+    /// The single browser (extension or direct) matching `preferred_browser`, if configured.
+    ///
+    /// Exact `id` matches take precedence over display `name` across both extension links and direct drivers, and
+    /// connected entries win over disconnected/connecting ones when multiple browsers share a display name.
+    pub fn preferred_browser_ref(&self) -> Option<crate::browser::BrowserRef> {
+        let wanted = self.preferred_browser.as_deref()?.trim();
+        if wanted.is_empty() {
+            return None;
+        }
+        let lower = wanted.to_lowercase();
+        let find_link = |pred: &dyn Fn(&Arc<Link>) -> bool| {
+            self.links
+                .iter()
+                .find(|l| l.connected() && pred(l))
+                .or_else(|| self.links.iter().find(|l| pred(l)))
+                .cloned()
+        };
+        let find_driver = |pred: &dyn Fn(&Arc<DriverEntry>) -> bool| {
+            self.drivers
+                .iter()
+                .find(|d| d.connected() && pred(d))
+                .or_else(|| self.drivers.iter().find(|d| pred(d)))
+                .cloned()
+        };
+        if let Some(link) = find_link(&|l| l.id == lower) {
+            return Some(crate::browser::BrowserRef::Extension(link));
+        }
+        if let Some(entry) = find_driver(&|d| d.id == lower) {
+            return Some(crate::browser::BrowserRef::Direct(entry));
+        }
+        if let Some(link) = find_link(&|l| l.name.to_lowercase() == lower) {
+            return Some(crate::browser::BrowserRef::Extension(link));
+        }
+        if let Some(entry) = find_driver(&|d| d.name.to_lowercase() == lower) {
+            return Some(crate::browser::BrowserRef::Direct(entry));
+        }
+        find_driver(&|d| d.endpoint.as_deref() == Some(wanted) || d.key == wanted).map(crate::browser::BrowserRef::Direct)
+    }
+
+    /// The preferred extension link when `preferred_browser` resolves to an extension link.
+    pub fn preferred_link(&self) -> Option<Arc<Link>> {
+        match self.preferred_browser_ref() {
+            Some(crate::browser::BrowserRef::Extension(link)) => Some(link),
+            _ => None,
+        }
+    }
+
+    /// The preferred direct driver when `preferred_browser` resolves to a direct driver.
+    pub fn preferred_driver(&self) -> Option<Arc<DriverEntry>> {
+        match self.preferred_browser_ref() {
+            Some(crate::browser::BrowserRef::Direct(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    /// The extension link agents use when they don't name one: the preferred browser when it is a connected extension
+    /// link, else the first connected link, else the preferred link if connecting, else the first link.
     pub fn default_link(&self) -> Option<Arc<Link>> {
-        self.links.iter().find(|l| l.connected()).or(self.links.first()).cloned()
+        self.preferred_link()
+            .filter(|l| l.connected())
+            .or_else(|| self.links.iter().find(|l| l.connected()).cloned())
+            .or_else(|| self.preferred_link())
+            .or_else(|| self.links.first().cloned())
+    }
+
+    /// The connected browser (extension or direct) agents use when they don't name one: the preferred browser when it
+    /// is connected, else fallback to the first connected extension link, else the first connected direct driver.
+    pub fn default_browser(&self) -> Option<crate::browser::BrowserRef> {
+        match self.preferred_browser_ref() {
+            Some(crate::browser::BrowserRef::Extension(link)) if link.connected() => {
+                return Some(crate::browser::BrowserRef::Extension(link));
+            }
+            Some(crate::browser::BrowserRef::Direct(entry)) if entry.connected() => {
+                return Some(crate::browser::BrowserRef::Direct(entry));
+            }
+            _ => {}
+        }
+        if let Some(link) = self.links.iter().find(|l| l.connected()).cloned() {
+            return Some(crate::browser::BrowserRef::Extension(link));
+        }
+        self.drivers.iter().find(|d| d.connected()).cloned().map(crate::browser::BrowserRef::Direct)
     }
 
     pub fn link_by_name(&self, wanted: &str) -> Option<Arc<Link>> {
@@ -830,6 +909,8 @@ pub struct Relay {
     pub persist: Notify,
     /// Serializes tab registry writes and records the shutdown's final write: a persist queued behind it does nothing.
     pub persist_lock: Mutex<bool>,
+    /// Serializes `config.json` writes and matching in-memory config updates so disk and memory never diverge.
+    pub config_lock: Mutex<()>,
     pub stopping: AtomicBool,
     pub stopped: Notify,
     pub tools: RwLock<Vec<Arc<dyn Tool>>>,
@@ -853,6 +934,10 @@ pub struct Relay {
     pub(crate) auto_attached: Mutex<Option<Instant>>,
     /// Driver keys of recorded profiles whose WebDriver BiDi session another client holds.
     pub(crate) firefox_busy: Mutex<Vec<String>>,
+    /// Active Firefox WebExtension transports bound strictly to their `DriverEntry::reg_id`.
+    pub(crate) ffext_transports: Mutex<HashMap<u64, Weak<browse_ffext::FfExtTransport>>>,
+    /// Per-profile async lock serializing Firefox WebExtension replacement and revocation.
+    pub(crate) ffext_profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 pub struct RelayConfig {
@@ -893,6 +978,7 @@ impl Relay {
         crate::paths::ensure_private_dir(&config.paths.data)?;
         let token = crate::secrets::relay_token(&config.paths)?;
         let known = crate::paths::read_json(&config.paths.browsers()).unwrap_or_default();
+        let preferred_browser = crate::config::read_preferred_browser(&config.paths);
         let file_roots = file_roots();
         Ok(Arc::new_cyclic(|me| Relay {
             me: me.clone(),
@@ -922,7 +1008,6 @@ impl Relay {
                 next_presentation_epoch: 1,
                 known,
                 tabs: HashMap::new(),
-                pending_active: HashMap::new(),
                 calls: CallTracker::default(),
                 handoffs: HashMap::new(),
                 reconnect_owners: HashMap::new(),
@@ -935,10 +1020,12 @@ impl Relay {
                 last_connected: None,
                 update_notice: None,
                 install_waiting_until: None,
+                preferred_browser,
             }),
             changed: Notify::new(),
             persist: Notify::new(),
             persist_lock: Mutex::new(false),
+            config_lock: Mutex::new(()),
             stopping: AtomicBool::new(false),
             stopped: Notify::new(),
             tools: RwLock::new(Vec::new()),
@@ -953,11 +1040,28 @@ impl Relay {
             profile_names: config.profile_names,
             auto_attached: Mutex::new(None),
             firefox_busy: Mutex::new(Vec::new()),
+            ffext_transports: Mutex::new(HashMap::new()),
+            ffext_profile_locks: Mutex::new(HashMap::new()),
         }))
     }
 
     pub fn me(&self) -> Arc<Relay> {
         self.me.upgrade().expect("the relay outlives its work")
+    }
+
+    /// The configured preferred browser id or name, if any.
+    pub fn preferred_browser(&self) -> Option<String> {
+        self.st().preferred_browser.clone()
+    }
+
+    /// Persists and applies the preferred browser live without interrupting existing tabs or connections.
+    pub fn set_preferred_browser(&self, browser: Option<String>) -> anyhow::Result<Option<String>> {
+        let _guard = self.config_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let normalized = crate::config::write_preferred_browser(&self.paths, browser.as_deref())?;
+        self.st().preferred_browser = normalized.clone();
+        self.changed.notify_waiters();
+        crate::rlog!("config.preferred_browser", browser = normalized.clone());
+        Ok(normalized)
     }
 
     /// The relay's state. The lock is not re-entrant: taking it again on a thread that holds it panics instead of
