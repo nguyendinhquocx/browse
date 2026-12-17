@@ -4,7 +4,7 @@
 </picture>
 
 Let your AI agents use your real browser: your tabs, your logins, your extensions. A small native MCP server, with a
-Chromium extension and direct WebDriver BiDi support for Firefox-family browsers (beta), for
+Chromium extension and Firefox support (beta), for
 [OpenCode](https://opencode.ai), Claude Code, Codex, Cursor and any other MCP client.
 
 ---
@@ -14,7 +14,7 @@ capture network traffic and record the screen, in tabs grouped out of your way. 
 prompt, a payment), they hand the tab back to you and continue once you click **Continue**.
 
 It works in Chrome, Edge, Brave, Arc, Helium, Vivaldi, Opera and Chromium (via the extension), and in Firefox, Firefox
-Developer Edition and Firefox Nightly (beta, directly over WebDriver BiDi, no extension needed).
+Developer Edition and Firefox Nightly (beta, via the WebExtension or directly over WebDriver BiDi).
 
 ## Install
 
@@ -136,8 +136,21 @@ prints a one-time code (`XXXX-XXXX`, good for 10 minutes) and waits. Open **Exte
 
 ### Firefox (beta)
 
-Firefox support is in beta: browse connects directly over WebDriver BiDi (no extension needed), so it may still have
-rough edges. It works with Firefox, Firefox Developer Edition and Firefox Nightly:
+The [Firefox WebExtension](firefox-ext/README.md) pairs with an open Firefox 140+ profile **without relaunching**
+or enabling remote debugging. In a normal session `navigator.webdriver` stays `false`.
+
+1. Once published, install the signed **OpenCode Browse** add-on from [Mozilla Add-ons](https://addons.mozilla.org/firefox/search/?q=OpenCode%20Browse).
+   For a temporary install, download the [dev zip](https://anoma.ly/release/browse/extension/dev/firefox), unzip it,
+   then choose **Load Temporary Add-on…** at `about:debugging#/runtime/this-firefox` and select `manifest.json`.
+   Temporary installs last until Firefox restarts.
+2. Run `browse firefox --webext`, enter the terminal's one-time code in the add-on, and confirm pairing.
+   Check `browse status` and use the toolbar popup to share a tab.
+
+The add-on can screenshot background tabs with `browser.tabs.captureTab`. Input is synthetic (`isTrusted: false`),
+so some sites ignore it. For trusted input, native dialogs or uploads, use **WebDriver BiDi**. For CDP features
+such as PDF export and recording, use Chromium.
+
+**WebDriver BiDi** needs no add-on. It works with Firefox, Firefox Developer Edition and Firefox Nightly:
 
 ```sh
 browse firefox                    # connect your real Firefox profile (starts it with remote control if closed)
@@ -149,8 +162,8 @@ browse disconnect                 # disconnect a directly driven browser
 ```
 
 You can also pass `--firefox` to `browse install` to connect a Firefox-family browser instead of the Chrome extension.
-While browse drives Firefox, Firefox shows a robot icon in the address bar and pages see `navigator.webdriver = true`.
-Both Chrome (extension) and Firefox (BiDi) can be connected at the same time; pass `browser` to `navigate` or `tabs new`
+With BiDi, Firefox shows a robot icon in the address bar and pages see `navigator.webdriver = true`.
+Chrome (extension) and Firefox (WebExtension or BiDi) can be connected at the same time; pass `browser` to `navigate` or `tabs new`
 (from `status`) to pick one.
 
 `newWindow`, `windowOf`, labelled tabs following their label's window, and `OPENCODE_BROWSER_AGENT_WINDOW=separate`
@@ -254,19 +267,29 @@ extension from your browser to finish.
   disconnects browse from every tab; browse shows a notification when that happens, and clicking the browse button on a
   tab lends it again. Chrome's own pages, the Web Store included, can't be lent.
 - **Handoffs:** the page shows a small card with the site's origin. Do the human part, then click **Continue** on the
-  card or the toolbar button. While a tab is recorded you get a system notification instead of the card.
+  card or the toolbar button. While a tab is recorded you get a system notification instead of the card. MCP
+  `2026-07-28` clients that advertise `io.modelcontextprotocol/events` can pass `wait: false` and subscribe to the
+  `handoff.finished` event instead of blocking the call.
+- **Password-manager and passkey prompts:** popups from other extensions (such as 1Password, Dashlane or Bitwarden)
+  are left alone by default—if one covers a page, browse pauses so you can hand it off instead of dismissing it.
+  Overlays are only dismissed when an agent presses `Escape` or when an autofill popup interrupts an active `fill` or
+  `type` call.
 - **Uploads.** Large files, or sites that reject copied files, work when the browser is on the same computer and the
   extension has "Allow access to file URLs" turned on in the browser's extensions page (browse → Details): that lets
   the extension read files on this computer, and browse only hands it files from its file roots. Otherwise browse
   copies the files in, up to 50 MB per call. Files that aren't on the relay's machine can be passed inline as base64
   (`{ name, data }`): those always copy in and fit about 10 MB per call (the 50 MB limit is for paths copied in), and
   mixing them with paths copies the paths in too.
-- **Several browsers at once.** Each connected browser has an id (like `chrome-macbook`); `status` lists them, and new
-  tabs open in the default browser unless `browser` names another. The id comes from the browser's name, or the name
-  set in the extension's settings. Helium tells extensions it is Chrome, so a browser on this computer that says it is
-  Chrome is named Helium (`helium-macbook`) when Helium has browse and no other browser here that could say "Chrome"
-  does. When browse can't tell, a browser already named Helium keeps its name and id. A Chrome browse can't see (a
-  custom profile folder, say) next to Helium may be named Helium too: set a name for it in the extension's settings.
+- **Several browsers at once.** Each connected browser has an id (like `chrome-macbook`); `status` lists them.
+  New tabs use the first connected browser unless you set a default with `browse set browser <id>`. If that browser
+  is reconnecting, browse waits briefly. If it stays offline, opening a tab fails and browse lists the connected
+  browsers. Pass `browser` to choose another browser for one tab, or run `browse set browser none` to clear the
+  default. Existing tabs stay in their original browser.
+  The id comes from the browser's name or the name set in the extension's settings. Helium tells extensions it is
+  Chrome, so a browser on this computer that says it is Chrome is named Helium (`helium-macbook`) when Helium has
+  browse and no other browser here that could say "Chrome" does. When browse can't tell, a browser already named
+  Helium keeps its name and id. A Chrome browse can't see (a custom profile folder, say) next to Helium may be
+  named Helium too: set a name for it in the extension's settings.
 - **Settings** (the extension's options page, applied right away): where agent tabs open (your window or their own),
   grouping (one shared group, one per task, or none), whether browse collapses agent groups by itself or leaves them
   as you set them (a handoff still opens its group so you can find the tab), when idle tabs close (10, 30, 60 minutes
@@ -277,7 +300,7 @@ extension from your browser to finish.
   sees the new tool. **Name this browser after its profile**: with no name set for it, a browser on the relay's
   computer is called by its profile, like `Chrome – Work` (id `chrome-work`), instead of `Chrome on <computer>`; a
   profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. Labs
-  features only work in browsers that have the browse extension.
+  features only work in browsers that have the Chromium browse extension.
 
 ## Tools
 
@@ -321,13 +344,16 @@ The agent starts `browse mcp`, a small stdio proxy, which starts the relay on de
 the relay over a WebSocket and runs its commands in your browser through `chrome.debugger`.
 
 - **The relay** (`browse serve`, in `rust/`) keeps agent tabs, handoffs, recordings and network captures, drives
-  each tab through a protocol driver (Chrome DevTools Protocol via the extension, or WebDriver BiDi directly for
-  Firefox-family browsers), and runs `execute` scripts in an embedded JavaScript engine (QuickJS). It runs until it's
+  each tab through a protocol driver (Chrome DevTools Protocol via the Chromium extension, the Firefox WebExtension,
+  or WebDriver BiDi directly for Firefox-family browsers), and runs `execute` scripts in an embedded pure-Rust
+  JavaScript engine (psychoscript). It runs until it's
   stopped (`browse restart`, `browse uninstall`, a signal) or restarts onto an update. The relay browse starts runs
   apart from the agent that started it, so closing that agent doesn't stop it (on Linux with systemd, in a user scope
   of its own via `systemd-run`).
-- **The extension** (`src/`) runs the relay's commands through `chrome.debugger`, keeps agent tabs in collapsed groups
-  by default (or their own window), closes idle ones, and shows the toolbar badge and the handoff card.
+- **The extensions** (`src/` for Chromium, `firefox-ext/` for Firefox) connect back to the relay over the local
+  WebSocket. The Chromium extension drives tabs through `chrome.debugger`, keeps agent tabs in collapsed groups by
+  default (or their own window), closes idle ones, and shows the toolbar badge and handoff card. The Firefox
+  WebExtension drives only explicitly opened or shared tabs via standard WebExtension APIs with no debugging port.
 - **Quiet in the page.** browse doesn't enable the CDP domains pages can detect, runs its own code in isolated worlds
   and leaves no globals behind. Input moves like a person: curved mouse paths, paced typing, gliding scroll (turn
   *Human-like input* off for full speed). This makes an agent hard to spot, not impossible: the browser shows its
@@ -352,7 +378,7 @@ to steer it, and that other programs on your computer may try to use the relay.
   crosses the connection. On every later connection both sides prove they hold the key before the extension obeys
   anything, so a program that grabs the port first can't drive your browser. The relay accepts only the published
   extension IDs (plus any listed in `OPENCODE_BROWSER_EXTENSION_ORIGINS`).
-- **`execute` is sandboxed, not a boundary.** Scripts run in QuickJS inside the relay with CPU, memory and time
+- **`execute` is sandboxed, not a boundary.** Scripts run in psychoscript inside the relay with CPU, memory and time
   limits, no Node, network or file access beyond the file roots (temp folders and `OPENCODE_BROWSER_FILE_ROOTS`).
   Treat code an agent runs as code running as you. The relay starts with an allowlisted environment, so your API keys
   aren't in it.

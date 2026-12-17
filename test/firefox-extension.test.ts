@@ -185,6 +185,14 @@ describe("Firefox WebExtension packaging, source archive, and reproducibility", 
       expect.arrayContaining([expect.stringContaining("relay-pairing.json")]),
     )
 
+    const contaminated = await repack(sourceZip, (dir) => {
+      for (const name of ["src/shared/.env.local", "firefox-ext/src/node_modules/a.ts", "rust/target/b", ".git/config"]) {
+        fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true })
+        fs.writeFileSync(path.join(dir, name), "unexpected")
+      }
+    })
+    expect((await checkFirefoxSourceZip(contaminated, version)).filter((p) => p.includes("unexpected source file"))).toHaveLength(4)
+
     const srcMissingBuildMd = await repack(sourceZip, (dir) => {
       fs.rmSync(path.join(dir, "BUILD.md"))
     })
@@ -259,6 +267,9 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
       parseFloat: globalThis.parseFloat,
       navigator: { platform: "MacIntel", userAgent: "Firefox" },
       performance: { getEntriesByType: () => [] },
+      setTimeout,
+      clearTimeout,
+      requestAnimationFrame: (cb: () => void) => queueMicrotask(cb),
       getComputedStyle: () => ({
         borderLeftWidth: "4px",
         borderRightWidth: "4px",
@@ -278,7 +289,7 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
           },
         },
         runtime: {
-          id: "browse@opencode.ai",
+          id: "browse@anoma.ly",
           getFrameId: (el: unknown) => frameIds.get(el) ?? -1,
           onMessage: {
             addListener: (fn: (msg: unknown, sender: unknown) => Promise<unknown> | undefined) => {
@@ -308,7 +319,7 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
     vm.runInNewContext(bundleSrc, sandbox)
     vm.runInNewContext(contentBundleSrc, sandbox)
 
-    const own = { id: "browse@opencode.ai" }
+    const own = { id: "browse@anoma.ly" }
     expect(listener!({ __bfx: true, action: "ping", payload: {} }, { id: "evil@other.ext" })).toBeUndefined()
     expect(listener!({ __bfx: true, action: "ping", payload: {} }, undefined)).toBeUndefined()
 
@@ -359,6 +370,17 @@ describe("Shared pairing crypto and packaged content-script privilege isolation 
     )) as { ok: boolean; result: { value: { title: string } } }
     expect(frameInfoRes.ok).toBe(true)
     expect(frameInfoRes.result.value.title).toBe("Test Page")
+
+    const frame = (await listener!(
+      {
+        __bfx: true,
+        action: "callHelper",
+        payload: { receiverToken: helpersRes.result.token, method: "nextFrame", specJson: '[{"v":500}]', awaitPromise: true },
+      },
+      own,
+    )) as { ok: boolean; result: { value: boolean } }
+    expect(frame.ok).toBe(true)
+    expect(frame.result.value).toBe(true)
 
     const parsesRes = (await listener!(
       {
