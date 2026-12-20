@@ -148,7 +148,9 @@ or enabling remote debugging. In a normal session `navigator.webdriver` stays `f
 
 The add-on can screenshot background tabs with `browser.tabs.captureTab`. Input is synthetic (`isTrusted: false`),
 so some sites ignore it. Uploads work on file inputs (browse copies the bytes in), but not through buttons that open a
-native file chooser. For trusted input, emulation or native dialogs, use **WebDriver BiDi**. For CDP features such as
+native file chooser. The add-on can't see or answer native `alert`/`confirm`/`prompt` dialogs: one blocks its page
+until you dismiss it in Firefox or close the tab, and calls to that tab time out with an error that says so. For
+trusted input, emulation or native dialogs, use **WebDriver BiDi**. For CDP features such as
 PDF export, recording and file-chooser uploads, use Chromium.
 
 **WebDriver BiDi** needs no add-on. It works with Firefox, Firefox Developer Edition and Firefox Nightly:
@@ -200,7 +202,8 @@ channel's release when it isn't the one running (a rollback reaches everyone too
 - `npx`, `bunx`, `pnpm dlx` and `yarn dlx` runs resolve the package themselves: they only tell you another release is
   out;
 - Arch Linux pacman/AUR installs (`opencode-browse-bin`) never self-update: they tell you when a newer release is out
-  so you can update with your AUR helper (`yay -Syu opencode-browse-bin` or `paru -Syu opencode-browse-bin`).
+  so you can update with your AUR helper (`yay -Syu opencode-browse-bin` or `paru -Syu opencode-browse-bin`). Once
+  the package is upgraded, a relay browse started moves to the new version when it's idle, like the others.
 
 Update checks and downloads use this computer's trusted certificates — the system store on macOS, Windows and Linux; on
 Linux `SSL_CERT_FILE`/`SSL_CERT_DIR` replace the system bundle, as with `curl` — and fall back to the bundled
