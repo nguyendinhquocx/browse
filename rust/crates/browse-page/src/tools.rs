@@ -399,6 +399,7 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         bail!("button must be left, right or middle");
     }
     let count = args.get("clickCount").and_then(Value::as_i64).unwrap_or(if bool_arg(&args, "double") { 2 } else { 1 }).clamp(1, 3);
+    let hold = actions::hold_arg(&ctx, &args, count).await?;
     let modifiers = modifiers_arg(&args);
     let options = pointer_options(&args, true);
     run_action(&c, AfterOptions::default(), move |c, input, out| {
@@ -418,12 +419,15 @@ async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 (None, None) => unreachable!(),
             };
             let held = actions::with_modifiers(input, &modifiers).await?;
-            let clicked = input.click(at, &button, count).await;
+            let clicked = match hold {
+                Some(ms) => input.hold(at, &button, ms).await,
+                None => input.click(at, &button, count).await,
+            };
             // A dialog that opened before the press (on mouseenter, say) stopped the click.
             if let Some(label) = label.filter(|_| input.pressed()) {
                 out.insert("clicked".into(), label);
             }
-            clicked?;
+            clicked.map_err(|error| crate::input::after_release(error, input.released()))?;
             actions::release_modifiers(input, &held).await?;
             Ok(())
         })
@@ -509,10 +513,15 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             // pressing Enter so a passkey prompt opened by form submission is preserved.
             let mut armed = false;
             for field in &fields {
-                let mut result = fill_one_scoped(c, input, field, timeout, force, &mut armed).await;
-                if let Err(error) = &result && is_retryable_input_interrupt(error) {
-                    // Another extension's autofill menu can take focus and the debugger; once browse is back, retry.
-                    result = fill_one_scoped(c, input, field, timeout, force, &mut armed).await;
+                let mut typed = false;
+                let mut result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
+                // Another extension's autofill menu can take focus and the debugger; once browse is back, retry, but
+                // only if no text was typed yet: the page may already have it, and typing it again fires a second input.
+                if let Err(error) = &result && is_retryable_input_interrupt(error) && !typed {
+                    result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
+                } else if let Err(error) = &result && typed && error.to_string().contains(snapshot::INTERRUPTED_COMMAND) {
+                    let label = field.spec.label();
+                    result = Err(anyhow!("Typing into {label} was cut off when another extension's UI took the debugger. The text may already be in the field, so browse didn't type it again; check the field before retrying."));
                 }
                 match result {
                     Ok(done) => filled.push(done),
@@ -543,11 +552,11 @@ fn is_retryable_input_interrupt(error: &anyhow::Error) -> bool {
         || error.to_string().contains(snapshot::INTERRUPTED_COMMAND)
 }
 
-async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, armed: &mut bool) -> Result<Value> {
+async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, armed: &mut bool, typed: &mut bool) -> Result<Value> {
     if *armed {
-        browse_core::with_protected_ui_eviction(c.page.tab(), fill_one(c, input, field, timeout, force, armed)).await
+        browse_core::with_protected_ui_eviction(c.page.tab(), fill_one(c, input, field, timeout, force, armed, typed)).await
     } else {
-        fill_one(c, input, field, timeout, force, armed).await
+        fill_one(c, input, field, timeout, force, armed, typed).await
     }
 }
 
@@ -558,6 +567,7 @@ async fn fill_one(
     timeout: Duration,
     force: bool,
     armed: &mut bool,
+    typed: &mut bool,
 ) -> Result<Value> {
     let resolved = target::resolve(&c.page, &c.tab_state, &field.spec, ResolveOptions { timeout, act: true }).await?;
     let label = target_label(&field.spec, &resolved.label);
@@ -622,6 +632,8 @@ async fn fill_one(
                         if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
                             bail!("{} did not take focus (it may be disabled, hidden, covered or not editable), so nothing was typed", label);
                         }
+                        // From here on the page may receive trusted input, so the field must not be filled twice.
+                        *typed = true;
                         if text.is_empty() {
                             input.press("Delete").await?;
                         } else if typed_fill {
@@ -758,21 +770,16 @@ async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let tab = browse_core::require_tab(&args)?;
     ctx.check_input(tab, "press", false).await?;
     let is_escape = keys.iter().any(|k| matches!(k.as_str(), "Escape" | "Esc"));
+    let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
+    let (keys, evicted) = actions::EscapePress::new(keys, count, &args);
     let body = async move {
         let c = open_input(&ctx, &args, "press").await?;
-        let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
         run_action(&c, AfterOptions::default(), move |c, input, out| {
             Box::pin(async move {
                 if let Some(target) = focus_target_with_retry(c, input, &args, is_escape, false).await? {
                     out.insert("target".into(), target);
                 }
-                for _ in 0..count {
-                    for key in &keys {
-                        input.press(key).await?;
-                    }
-                }
-                out.insert("pressed".into(), json!(keys));
-                Ok(())
+                keys.press(&c.page, input, out).await
             })
         })
         .await
@@ -780,7 +787,7 @@ async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     // Escape / Esc is the explicit agent gesture to dismiss an unwanted extension popup; arm before `open_input`
     // so initial page attachment can also evict if the popup was already open.
     if is_escape {
-        browse_core::with_protected_ui_eviction(tab, body).await
+        browse_core::with_protected_ui_eviction_tracked(tab, evicted, body).await
     } else {
         body.await
     }
@@ -1935,8 +1942,14 @@ mod tests {
         log: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
         interrupt_first_fill: std::sync::atomic::AtomicBool,
         interrupt_first_focus: std::sync::atomic::AtomicBool,
+        /// Records the inserted text, then fails as if Chrome lost the reply after dispatching it.
+        interrupt_first_insert: std::sync::atomic::AtomicBool,
         protected_nav: bool,
         redirect_mismatch: bool,
+        /// Another extension's popup covers the page until the first helper call made with eviction armed.
+        popup: std::sync::atomic::AtomicBool,
+        /// Another extension's popup takes the debugger on this mouse event ("down" or "up") and every one after it.
+        popup_on_pointer: Option<&'static str>,
     }
 
     #[async_trait]
@@ -2011,6 +2024,9 @@ mod tests {
             _: browse_core::CallOptions,
         ) -> browse_core::Eval {
             let allowed = browse_core::protected_ui_eviction_allowed(1);
+            if allowed && self.popup.swap(false, Ordering::SeqCst) {
+                browse_core::note_protected_ui_evicted(1);
+            }
             let op = decl
                 .split("this.")
                 .nth(1)
@@ -2046,7 +2062,7 @@ mod tests {
                     if self.interrupt_first_fill.swap(false, Ordering::SeqCst) {
                         return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
                     }
-                    Ok(Ok(browse_core::Evaluated::Json(json!("ok"))))
+                    Ok(Ok(browse_core::Evaluated::Json(json!("needsinput"))))
                 }
                 _ => Ok(Ok(browse_core::Evaluated::Json(json!({})))),
             }
@@ -2064,13 +2080,29 @@ mod tests {
         async fn set_files(&self, _: &browse_core::RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
             Err(browse_core::DriverError::Unsupported("set_files"))
         }
-        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn pointer(&self, event: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+            let kind = match event {
+                browse_core::PointerEvent::Down { .. } => "down",
+                browse_core::PointerEvent::Up { .. } => "up",
+                _ => return Ok(()),
+            };
+            let mut log = self.log.lock().unwrap();
+            let blocked = self.popup_on_pointer.is_some_and(|on| on == kind || log.iter().any(|(op, _)| op == &format!("pointer:{on}")));
+            log.push((format!("pointer:{kind}"), false));
+            if blocked {
+                return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
+            }
+            Ok(())
+        }
         async fn key(&self, event: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
             self.log.lock().unwrap().push((format!("key:{}", event.key), browse_core::protected_ui_eviction_allowed(1)));
             Ok(())
         }
         async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
             self.log.lock().unwrap().push((format!("insert:{text}"), browse_core::protected_ui_eviction_allowed(1)));
+            if self.interrupt_first_insert.swap(false, Ordering::SeqCst) {
+                return Err(browse_core::DriverError::Protocol(format!("Input.insertText {}", snapshot::INTERRUPTED_COMMAND)));
+            }
             Ok(())
         }
         async fn drag(
@@ -2102,8 +2134,11 @@ mod tests {
             log: log.clone(),
             interrupt_first_fill: std::sync::atomic::AtomicBool::new(true),
             interrupt_first_focus: std::sync::atomic::AtomicBool::new(true),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
             protected_nav: false,
             redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
         });
         let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
         let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2141,8 +2176,11 @@ mod tests {
             log: log.clone(),
             interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
             interrupt_first_focus: std::sync::atomic::AtomicBool::new(true),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
             protected_nav: false,
             redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
         });
         let ctx_esc = ToolContext {
             browser: Arc::new(TrackingEvictBrowser { driver: driver_esc, state: Arc::new(TabState::default()) }),
@@ -2164,8 +2202,11 @@ mod tests {
             log: log_blocked.clone(),
             interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
             interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
             protected_nav: true,
             redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
         });
         let state = Arc::new(TabState::default());
         let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state });
@@ -2179,6 +2220,65 @@ mod tests {
         assert!(blocked_entries.iter().all(|(op, a)| !op.starts_with("key:") && !*a), "must send zero keystrokes and never arm eviction: {blocked_entries:?}");
     }
 
+    /// Issue #650: an autofill frame that opens on the first input can cut off `Input.insertText` after it ran.
+    /// `fill` must not type the value a second time (the page would see two input events); it reports the doubt.
+    #[tokio::test]
+    async fn fill_does_not_retype_after_input_was_interrupted() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: log.clone(),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_insert: std::sync::atomic::AtomicBool::new(true),
+            protected_nav: false,
+            redirect_mismatch: false,
+            popup: std::sync::atomic::AtomicBool::new(false),
+            popup_on_pointer: None,
+        });
+        let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
+        let ctx = ToolContext { browser, file_roots: Vec::new() };
+        let fill_tool = tools().into_iter().find(|t| t.spec().name == "fill").unwrap();
+        let out = fill_tool.call(ctx, json!({ "tab": 1, "selector": "#first", "value": "Ada" })).await.unwrap();
+        assert!(out.is_error, "an interrupted insert must not report success: {}", text_of(&out));
+        assert!(text_of(&out).contains("check the field before retrying"), "{}", text_of(&out));
+        let entries = log.lock().unwrap().clone();
+        let inserts = entries.iter().filter(|(op, _)| op.starts_with("insert:")).count();
+        assert_eq!(inserts, 1, "the value must be typed exactly once: {entries:?}");
+    }
+
+    /// Issue #649: a lone untargeted Escape that evicts another extension's popup is spent on it and never reaches the
+    /// page (which could close its own dialog); with nothing to evict, or with a target, Escape is sent as usual.
+    #[tokio::test]
+    async fn untargeted_escape_that_evicts_a_popup_is_not_sent_to_the_page() {
+        let press_tool = tools().into_iter().find(|t| t.spec().name == "press").unwrap();
+        for (popup, args, sent) in [
+            (true, json!({ "tab": 1, "key": "Escape" }), false),
+            (false, json!({ "tab": 1, "key": "Escape" }), true),
+            (true, json!({ "tab": 1, "key": "Escape", "count": 2 }), true),
+            (true, json!({ "tab": 1, "selector": "#email", "key": "Escape" }), true),
+        ] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let driver = Arc::new(ProtectedFlowDriver {
+                events: tokio::sync::broadcast::channel(16).0,
+                log: log.clone(),
+                interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                protected_nav: false,
+                redirect_mismatch: false,
+                popup: std::sync::atomic::AtomicBool::new(popup),
+                popup_on_pointer: None,
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+            let out = press_tool.call(ctx, args.clone()).await.unwrap();
+            assert!(!out.is_error, "{}", text_of(&out));
+            let entries = log.lock().unwrap().clone();
+            assert_eq!(entries.iter().any(|(op, _)| op == "key:Escape"), sent, "{args}: {entries:?}");
+            assert_eq!(text_of(&out).contains("dismissed"), !sent, "{args}: {}", text_of(&out));
+        }
+    }
+
     /// Issue #586: `navigate` / `wait_lifecycle` returns early with a `warning` instead of stalling 30 s when a
     /// passkey prompt detaches the debugger before `Page.loadEventFired` — including after a 302 redirect whose
     /// `loaderId` no longer matches `Page.navigate`'s initial navigation id.
@@ -2190,8 +2290,11 @@ mod tests {
                 log: Arc::new(std::sync::Mutex::new(Vec::new())),
                 interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
                 interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
                 protected_nav: true,
                 redirect_mismatch,
+                popup: std::sync::atomic::AtomicBool::new(false),
+                popup_on_pointer: None,
             });
             let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
             let ctx = ToolContext { browser, file_roots: Vec::new() };
@@ -2208,6 +2311,37 @@ mod tests {
                 parsed["warning"].as_str().is_some_and(|w| w.contains("Another extension's popup")),
                 "{wait_until} (redirect={redirect_mismatch}): expected protected-ui warning, got {parsed}"
             );
+        }
+    }
+
+    /// Issue #667: when another extension's popup takes the debugger while the release is in flight (an autofill menu
+    /// the click itself opened), the page may already have the click, so click must not suggest a plain retry. A popup
+    /// that refused the press passes the usual dismiss-and-retry advice through.
+    #[tokio::test]
+    async fn click_cut_off_after_the_release_went_out_does_not_suggest_a_retry() {
+        let click_tool = tools().into_iter().find(|t| t.spec().name == "click").unwrap();
+        for (on, landed) in [("up", true), ("down", false)] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let driver = Arc::new(ProtectedFlowDriver {
+                events: tokio::sync::broadcast::channel(16).0,
+                log: log.clone(),
+                interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_insert: std::sync::atomic::AtomicBool::new(false),
+                protected_nav: false,
+                redirect_mismatch: false,
+                popup: std::sync::atomic::AtomicBool::new(false),
+                popup_on_pointer: Some(on),
+            });
+            let ctx = ToolContext { browser: Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) }), file_roots: Vec::new() };
+            let text = match click_tool.call(ctx, json!({ "tab": 1, "selector": "#new" })).await {
+                Ok(out) => text_of(&out),
+                Err(error) => error.to_string(),
+            };
+            let entries = log.lock().unwrap().clone();
+            assert_eq!(entries.iter().filter(|(op, _)| op == "pointer:down").count(), 1, "{on}: pressed once: {entries:?}");
+            assert_eq!(text.contains("may already have handled it"), landed, "{on}: {text}");
+            assert_eq!(text.contains("is covering the page"), !landed, "{on}: the original message passes through: {text}");
         }
     }
 }

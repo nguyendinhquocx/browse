@@ -265,6 +265,9 @@ extension from your browser to finish.
   browse leaves a new tab (or window) behind when it would close the last one.
 - **Relay restarts keep agent tabs.** The relay saves the tabs agents opened and their options, and takes them back
   when it starts again (after an update, say).
+- **Browser restarts keep agent tabs grouped.** Tabs the browser restores into an agent group stay there (and with
+  "separate" windows, their window stays the agents'). browse can't tell after a restart which of them were opened
+  with `keepOpen`, so it keeps them all open until an agent or you close them.
 - **Hand an agent one of your tabs** by clicking the toolbar button on it. The badge shows **ON**; click again to take
   it back. While an agent works the badge reads **RUN**, and **WAIT** when it needs you. The button always works: a
   click while an agent runs takes the tab back. The browser's debugging bar (**Cancel**, or **OK** in some browsers)
@@ -277,7 +280,11 @@ extension from your browser to finish.
 - **Password-manager and passkey prompts:** popups from other extensions (such as 1Password, Dashlane or Bitwarden)
   are left alone by default—if one covers a page, browse pauses so you can hand it off instead of dismissing it.
   Overlays are only dismissed when an agent presses `Escape` or when an autofill popup interrupts an active `fill` or
-  `type` call.
+  `type` call. A popup that keeps reopening each time it's dismissed (for example, every time the field gets focus) is
+  dismissed only a few times before browse stops and reports it, so you can take over. An `Escape` that dismisses such
+  a popup isn't passed on to the page, so a form in the page's own dialog stays open. When a click itself opens such a
+  popup (by focusing a field) before browse hears back, `click` says the page may already have the click, so the agent
+  checks the page instead of clicking again.
 - **Uploads.** Large files, or sites that reject copied files, work when the browser is on the same computer and the
   extension has "Allow access to file URLs" turned on in the browser's extensions page (browse → Details): that lets
   the extension read files on this computer, and browse only hands it files from its file roots. Otherwise browse
@@ -303,8 +310,10 @@ extension from your browser to finish.
   as PDF** gives agents the `pdf` tool and `page.pdf()` in `execute`. Restart your agent after turning one on so it
   sees the new tool. **Name this browser after its profile**: with no name set for it, a browser on the relay's
   computer is called by its profile, like `Chrome – Work` (id `chrome-work`), instead of `Chrome on <computer>`; a
-  profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. Labs
-  features only work in browsers that have the Chromium browse extension.
+  profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. **Press
+  and hold** lets `click` keep the mouse button down for up to 30 seconds before letting go (`hold`, in
+  milliseconds; in `execute`, Playwright's `delay` on a single click, ignored as before while it's off), for controls
+  that only act on a long press. Labs features only work in browsers that have the Chromium browse extension.
 
 ## Tools
 

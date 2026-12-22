@@ -198,6 +198,7 @@ pub struct Input<'a> {
     pub modifiers: Modifiers,
     bounded: bool,
     pressed: bool,
+    released: bool,
 }
 
 struct CancelButtonGuard<'b> {
@@ -234,7 +235,7 @@ impl<'a> Input<'a> {
             .platform()
             .map(|p| p.to_ascii_lowercase().contains("mac"))
             .unwrap_or(false);
-        let mut input = Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false };
+        let mut input = Input { page, state, human, mac, viewport: None, modifiers: Modifiers::NONE, bounded: false, pressed: false, released: false };
         let _ = input.release_abandoned().await;
         input
     }
@@ -305,6 +306,11 @@ impl<'a> Input<'a> {
     /// Whether a mouse button press was sent to the page.
     pub fn pressed(&self) -> bool {
         self.pressed
+    }
+
+    /// Whether a mouse release went out in this action, even if its answer never came back.
+    pub fn released(&self) -> bool {
+        self.released
     }
 
     /// Resolves once a dialog opens that stops input. One browse answers itself (an auto policy, a beforeunload)
@@ -602,6 +608,7 @@ impl<'a> Input<'a> {
             click_count: click_count.max(1) as u32,
             modifiers: self.modifiers,
         };
+        self.released = true;
         let outcome = match Self::dispatch_on(page, bounded, move |d| async move { d.pointer(event).await }).await {
             // The release was delivered and the page closed its own tab in response (`window.close()` in a click
             // handler): the click happened. Chrome drops the command's answer with the tab; Firefox answers first.
@@ -660,6 +667,36 @@ impl<'a> Input<'a> {
         }
         self.move_to(at, 1).await?;
         self.click_after_move(button, count).await
+    }
+
+    /// Presses `button` at `at`, keeps it down for `ms` milliseconds, then releases it: a long press (click's `hold`).
+    pub async fn hold(&mut self, at: Point, button: &str, ms: u64) -> Result<()> {
+        if !self.human && self.page.driver().flushes_move_on_down() {
+            self.move_and_down(at, button, 1).await?;
+        } else {
+            self.move_to(at, 1).await?;
+            self.down(button, 1).await?;
+        }
+        self.bounded |= Self::is_new_tab_click(button, self.modifiers);
+        let bit = Self::button_bit(button);
+        let page = self.page.as_ref();
+        // While the button is held, a stopped call (the future dropped mid-sleep) leaves it marked abandoned, so the
+        // next input action releases it; a dialog the press opened ends the hold, as it would end a drag.
+        let armed = std::sync::atomic::AtomicBool::new(true);
+        let cancel_guard = CancelButtonGuard { page, state: &mut self.state, bit, armed: &armed };
+        let paused = tokio::select! {
+            biased;
+            _ = Self::dialog_pauses_on(page) => true,
+            _ = human::sleep_ms(ms as f64) => false,
+        };
+        armed.store(false, std::sync::atomic::Ordering::Relaxed);
+        if paused {
+            cancel_guard.state.buttons &= !bit;
+            cancel_guard.state.abandoned_buttons &= !bit;
+            return Err(Interrupted.into());
+        }
+        drop(cancel_guard);
+        self.up(button, 1).await
     }
 
     /// Presses and releases at the pointer's current position, after a caller has moved it there.
@@ -919,6 +956,18 @@ impl<'a> Input<'a> {
     }
 }
 
+/// Another extension's popup (an autofill menu the click itself opened, say) can take the debugger while the release
+/// is in flight. The page may already have the click, so don't pass on advice to retry, which would click it twice.
+pub(crate) fn after_release(error: anyhow::Error, released: bool) -> anyhow::Error {
+    let message = error.to_string();
+    if !released || !(crate::navigation::is_protected_ui_error(&error) || message.contains(crate::snapshot::INTERRUPTED_COMMAND)) {
+        return error;
+    }
+    anyhow!(
+        "The click was sent, but another extension's popup (an autofill menu or passkey prompt, maybe) took over the page before browse heard back, so the page may already have handled it. Press Escape (without a ref or selector) to dismiss an unwanted autofill popup, or use the handoff tool if the user needs to complete it, then check the page before clicking again: a blind retry could click twice."
+    )
+}
+
 fn shifted(key: &str) -> Option<String> {
     let c = key.chars().next()?;
     if c.is_ascii_lowercase() {
@@ -1166,6 +1215,48 @@ mod tests {
         let (page, bidi) = recording_page_with(false, MoveBehavior::DelayOk(delay)).await;
         Input::new(&page, false).await.click(Point { x: 10.0, y: 20.0 }, "left", 1).await.unwrap();
         assert_eq!(*bidi.order.lock().unwrap(), vec!["move-sent", "move-ack", "down", "up"]);
+    }
+
+    #[tokio::test]
+    async fn hold_keeps_the_button_down_before_releasing() {
+        for flushes_on_down in [false, true] {
+            let (page, tab) = recording_page_with(flushes_on_down, MoveBehavior::Immediate).await;
+            let mut input = Input::new(&page, false).await;
+            let started = std::time::Instant::now();
+            input.hold(Point { x: 10.0, y: 20.0 }, "left", 120).await.unwrap();
+            assert!(started.elapsed() >= std::time::Duration::from_millis(120), "released too soon");
+            assert!(input.pressed() && input.state.buttons == 0, "the button is up afterwards");
+            assert_eq!(*tab.order.lock().unwrap(), vec!["move-sent", "move-ack", "down", "up"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hold_stopped_mid_press_is_released_by_the_next_action() {
+        let (page, tab) = recording_page().await;
+        {
+            let mut input = Input::new(&page, false).await;
+            let stopped = tokio::time::timeout(std::time::Duration::from_millis(60), input.hold(Point { x: 10.0, y: 20.0 }, "left", 30_000)).await;
+            assert!(stopped.is_err(), "the hold was still pressing");
+        }
+        assert_eq!(*tab.order.lock().unwrap(), vec!["move-sent", "move-ack", "down"]);
+        let input = Input::new(&page, false).await;
+        assert_eq!(*tab.order.lock().unwrap(), vec!["move-sent", "move-ack", "down", "up"], "the next action lets go first");
+        assert_eq!((input.state.buttons, input.state.abandoned_buttons), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_dialog_opened_by_the_press_ends_the_hold() {
+        let (page, tab) = recording_page().await;
+        let events = tab.events.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let dialog = browse_core::Dialog { kind: browse_core::DialogKind::Confirm, message: "sure?".into(), default_prompt: String::new(), url: "about:blank".into() };
+            let _ = events.send(browse_core::PageEvent::DialogOpened(dialog));
+        });
+        let mut input = Input::new(&page, false).await;
+        let held = tokio::time::timeout(std::time::Duration::from_secs(5), input.hold(Point { x: 10.0, y: 20.0 }, "left", 30_000)).await.expect("the hold ignored the dialog");
+        assert!(held.unwrap_err().downcast_ref::<Interrupted>().is_some());
+        assert_eq!((input.state.buttons, input.state.abandoned_buttons), (0, 0));
     }
 
     #[derive(Clone, Copy)]
