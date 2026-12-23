@@ -3,6 +3,8 @@
   <img src="assets/banner-light.png" alt="browse: let your AI agents use your real browser. An isometric desk computer whose screen shows a web browser with an agent's tab group, cabled to a small relay box.">
 </picture>
 
+<a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-g-dark-20.svg"><img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-g-light-20.svg" height="20" /></picture></a>
+
 Let your AI agents use your real browser: your tabs, your logins, your extensions. A small native MCP server, with a
 Chromium extension and Firefox support (beta), for
 [OpenCode](https://opencode.ai), Claude Code, Codex, Cursor and any other MCP client.
@@ -291,6 +293,10 @@ extension from your browser to finish.
   copies the files in, up to 50 MB per call. Files that aren't on the relay's machine can be passed inline as base64
   (`{ name, data }`): those always copy in and fit about 10 MB per call (the 50 MB limit is for paths copied in), and
   mixing them with paths copies the paths in too.
+- **Calls sent together.** When an agent sends several calls at once, the ones for the same tab run one at a time in
+  the order they were sent (reads like `snapshot` included), so a click never overtakes the fill before it. Calls for
+  other tabs still run in parallel. `handoff` and `demonstrate` wait their turn but don't hold up the calls after
+  them, and `dialog` never waits.
 - **Several browsers at once.** Each connected browser has an id (like `chrome-macbook`); `status` lists them.
   New tabs use the first connected browser unless you set a default with `browse set browser <id>`. If that browser
   is reconnecting, browse waits briefly. If it stays offline, opening a tab fails and browse lists the connected
@@ -313,7 +319,20 @@ extension from your browser to finish.
   profile still named "Person 1" goes by its account's name. Its id changes once when you turn it on or off. **Press
   and hold** lets `click` keep the mouse button down for up to 30 seconds before letting go (`hold`, in
   milliseconds; in `execute`, Playwright's `delay` on a single click, ignored as before while it's off), for controls
-  that only act on a long press. Labs features only work in browsers that have the Chromium browse extension.
+  that only act on a long press. **Fresh snapshot on stale refs**: when the page changed and a ref no longer points at
+  the element it was taken from, the action still fails without touching it, but its error also carries a fresh snapshot
+  (only what changed, when it can compare with the last one), so the agent can retry with a current ref straight away.
+  **Narrow an open tab's sites** lets an agent give a tab that's already open, a lent one included, a smaller
+  `allowedOrigins` list (`tabs` with `action: "restrict"`), say to finish a half-filled form on one site only. A tab
+  without a list gets one; a tab with a list only takes entries it already allows (a host a wildcard covers stays a
+  wildcard), never more. It's refused when the page the tab shows is outside the new list, so setting it never moves
+  your page. After that every navigation in the tab is checked, yours included: going to a site outside the list (a
+  link you click, a form that redirects) is stopped, or sends the tab to a blank page, and what was on it can be lost. A
+  lent tab keeps the list across a relay restart and drops it when you take it back. Widening still means a new tab.
+  **Iframe option for input tools** gives `click`, `fill`, `type`, `press`, `select` and `hover` the `frame` option
+  `eval` has (the selector of an `<iframe>`), so `fill` with `frame: 'iframe[title="Editor"]'` and `selector:
+  '.cm-content'` works like the chained selector `iframe[title="Editor"] >> frame >> .cm-content`. Refs don't need it.
+  Labs features only work in browsers that have the Chromium browse extension.
 
 ## Tools
 
@@ -340,6 +359,13 @@ plain`), say for a client with its own code mode; `browse install` keeps the fla
 | `execute` | For other clients: JavaScript with a Playwright-style `page`, `snapshot()`, `ref()`, `handoff()`, `state` and `browse.<tool>()`. Each result starts with the tab it ended in, to pass back as `tab` |
 
 `click` and `fill` on text fields fail when something covers the target, naming what is on top, unless you pass `force: true`.
+A ref to one of several controls with the same name (a **Delete** button on every row) fails as stale when the list
+reuses its row for another item (a list that shifts the remaining items up after a delete), instead of acting on that
+item; take a new snapshot after an action that changes a list. A snapshot scoped with `within` (an iframe, a dialog)
+leaves the refs of the earlier snapshot of the page working. A selector that matches nothing on the page but does
+inside an iframe fails naming that iframe and how to reach into it. An `eval` in its default isolated world that fails
+on a global the page defined (`turnstile is not defined`, or reading a property of it) says so and suggests
+`world: "main"`.
 
 Everything is a CLI too: `browse navigate https://example.com` prints the new tab's id, then `browse snapshot --tab
 <id>`, `browse click e12 --tab <id>`, `browse execute --file script.js`. `browse tools` lists them and `browse <tool>

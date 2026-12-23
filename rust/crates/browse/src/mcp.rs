@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use browse_core::{Content, ToolCallRequest, ToolOutput};
 use serde_json::{Value, json};
 
+use crate::mcp_order::TabOrder;
 use crate::{VERSION, relay, update};
 
 /// The revision that needs no `initialize`: requests carry their own `_meta` envelope, and every result says
@@ -29,11 +30,12 @@ const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
-/// The Skills extension (SEP-2640): a client that declares it gets browse's instructions as one skill instead of as
-/// `instructions`; every other client gets `instructions` and no skill.
+/// The Skills extension (SEP-2640): a client that declares it gets `skill://browse/SKILL.md` via `skills/list` /
+/// `skills/get` / `resources/read` and no `instructions`. Other clients get short pointer `instructions` and can
+/// still read `skill://browse/SKILL.md` as a standard MCP resource.
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const SKILL_URI: &str = "skill://browse/SKILL.md";
-const SKILL_DESCRIPTION: &str = "How to drive the user's real browser with browse's tools: tabs, snapshot refs, verifying each step, when to hand a login to the user and closing tabs. Read it before using browse's tools.";
+const SKILL_DESCRIPTION: &str = "How to drive the user's real browser with browse: tabs, snapshots, pacing, page confirmation screens, logins, profiles, and closing tabs. Read it before using browse's tools.";
 /// MCP Events (SEP-3415, 2026-07-28): push notifications when a non-blocking handoff finishes.
 const EVENTS: &str = "io.modelcontextprotocol/events";
 const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
@@ -50,6 +52,8 @@ struct Running {
     calls: Mutex<HashMap<String, Pending>>,
     /// Active `events/stream` subscriptions, by their JSON-RPC id (as JSON text).
     streams: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Keeps calls for one tab in the order they arrived (crate::mcp_order).
+    order: Arc<TabOrder>,
 }
 
 struct Pending {
@@ -189,9 +193,21 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 let previous = running.calls.lock().unwrap().insert(id_key.clone(), Pending { key: key.clone(), cancelled: false });
                 if let Some(previous) = previous.filter(|p| !p.cancelled) {
                     cancel_relay(previous.key);
+                    running.order.wake();
                 }
+                // Taken here, on the reading thread, so calls for one tab keep the order they arrived in.
+                let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+                let mut ticket = running.order.enqueue(name, params.get("arguments").unwrap_or(&Value::Null));
                 std::thread::spawn(move || {
+                    if !ticket.wait(|| is_cancelled(&running, &id_key, &key)) {
+                        take_if_cancelled(&running, &id_key, &key);
+                        let mut count = running.count.lock().unwrap();
+                        *count -= 1;
+                        running.idle.notify_all();
+                        return;
+                    }
                     let mut result = call(&params, &client, &key, events_enabled);
+                    drop(ticket);
                     reply_call(&running, &id_key, &key, &out, || {
                         // Once per process: a notify-only install tells the agent about an update to pass on.
                         if let Some((summary, command)) = update::pending_notice()
@@ -214,11 +230,11 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 });
             }
             "resources/list" => {
-                let resources = if skills { json!([{ "uri": SKILL_URI, "name": "browse", "description": SKILL_DESCRIPTION, "mimeType": "text/markdown" }]) } else { json!([]) };
+                let resources = json!([{ "uri": SKILL_URI, "name": "browse", "description": SKILL_DESCRIPTION, "mimeType": "text/markdown" }]);
                 reply(&out, id, if modern { listed(json!({ "resources": resources })) } else { json!({ "resources": resources }) });
             }
             "resources/read" => match params.get("uri").and_then(Value::as_str) {
-                Some(SKILL_URI) if skills => {
+                Some(SKILL_URI) => {
                     let text = frozen(&mut skill, &client, || skill_file(&client, tools)).to_string();
                     let result = json!({ "contents": [{ "uri": SKILL_URI, "mimeType": "text/markdown", "text": text }] });
                     reply(&out, id, if modern { cached(result) } else { result });
@@ -263,13 +279,14 @@ fn declares_events(capabilities: &Value) -> bool {
     capabilities.get("extensions").and_then(|extensions| extensions.get(EVENTS)).is_some_and(|events| !events.is_null())
 }
 
-/// browse's capabilities: tools, plus skills and/or MCP events extensions when declared.
+/// browse's capabilities: tools and resources (for `skill://browse/SKILL.md`), plus skills and/or MCP events
+/// extensions when declared.
 fn capabilities(tools: Value, skills: bool, events: bool) -> Value {
     let mut caps = serde_json::Map::new();
     caps.insert("tools".into(), tools);
+    caps.insert("resources".into(), json!({}));
     let mut extensions = serde_json::Map::new();
     if skills {
-        caps.insert("resources".into(), json!({}));
         extensions.insert(SKILLS.into(), json!({}));
     }
     if events {
@@ -559,12 +576,12 @@ fn write_stream<W: Write>(out: &Mutex<W>, cancelled: &AtomicBool, message: &Valu
     out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_ok()
 }
 
-/// The skill's SKILL.md: frontmatter, then the instructions this client would otherwise get.
+/// The skill's SKILL.md: frontmatter, then this client surface's skill body.
 fn skill_file(client: &str, tools: Option<&str>) -> String {
     format!(
         "---\nname: browse\ndescription: {}\n---\n\n{}\n",
         serde_json::to_string(SKILL_DESCRIPTION).expect("skill description is a valid JSON string"),
-        relay::instructions(client, tools).trim_end()
+        relay::skill(client, tools).trim_end()
     )
 }
 
@@ -621,7 +638,13 @@ fn cancel(running: &Running, request: &Value) {
     }
     if let Some(key) = cancel_call(running, &id) {
         cancel_relay(key);
+        running.order.wake();
     }
+}
+
+/// Whether the call was cancelled, or its id reused by a newer call.
+fn is_cancelled(running: &Running, id: &str, key: &str) -> bool {
+    running.calls.lock().unwrap().get(id).filter(|p| p.key == key).is_none_or(|p| p.cancelled)
 }
 
 fn cancel_call(running: &Running, id: &str) -> Option<String> {
@@ -771,10 +794,10 @@ mod tests {
 
     #[test]
     fn capabilities_combine_skills_and_events_cleanly() {
-        assert_eq!(capabilities(json!({}), false, false), json!({ "tools": {} }));
+        assert_eq!(capabilities(json!({}), false, false), json!({ "tools": {}, "resources": {} }));
         assert_eq!(
             capabilities(json!({}), false, true),
-            json!({ "tools": {}, "extensions": { EVENTS: { "listChanged": false } } })
+            json!({ "tools": {}, "resources": {}, "extensions": { EVENTS: { "listChanged": false } } })
         );
         assert_eq!(
             capabilities(json!({}), true, true),

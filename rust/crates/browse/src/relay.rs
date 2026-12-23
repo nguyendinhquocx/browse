@@ -468,6 +468,18 @@ pub fn instructions(client: &str, requested: Option<&str>) -> String {
         .unwrap_or_else(|| browse_relay::surface::instructions(client, requested).to_string())
 }
 
+/// The MCP skill body for `client` (with the tools it asked for): the running relay's, else this build's, without
+/// starting a relay.
+pub fn skill(client: &str, requested: Option<&str>) -> String {
+    let running = match probe() {
+        Probe::Running(_) => authorized("GET", "/skill", &client_header(Some(client), requested), None, Some(Duration::from_secs(10))).ok(),
+        _ => None,
+    };
+    running
+        .and_then(|v| v["skill"].as_str().map(str::to_string))
+        .unwrap_or_else(|| browse_relay::surface::skill(client, requested).to_string())
+}
+
 /// The extension's state (`connected`, `pairingState`, `nextStep`, browsers, tabs) when a relay is running.
 /// `waiting` tells the relay an install is waiting for the extension to come.
 pub fn extension_status(waiting: bool) -> Option<Value> {
@@ -552,6 +564,13 @@ fn with_labs(mut specs: Vec<ToolSpec>, local: Vec<ToolSpec>) -> Vec<ToolSpec> {
             props.entry(arg).or_insert(schema);
         }
     }
+    for (tool, action, _) in browse_relay::settings::LAB_ACTIONS {
+        if let Some(values) = specs.iter_mut().find(|s| s.name == tool).and_then(|s| s.input_schema.pointer_mut("/properties/action/enum")).and_then(|v| v.as_array_mut())
+            && !values.iter().any(|v| v == action)
+        {
+            values.push(action.into());
+        }
+    }
     for spec in local {
         if browse_relay::settings::LABS.contains(&spec.name.as_str()) && !specs.iter().any(|s| s.name == spec.name) {
             specs.push(spec);
@@ -621,6 +640,10 @@ mod tests {
         let click = |list: &[ToolSpec]| list.iter().find(|s| s.name == "click").unwrap().input_schema["properties"].get("hold").is_some();
         assert!(!click(&browse_relay::surface::labs(local_specs(), |_| false)), "a tool list hides a Labs argument that's off");
         assert!(click(&cli), "the CLI still takes it");
+        let restrict = |list: &[ToolSpec]| list.iter().find(|s| s.name == "tabs").unwrap().input_schema["properties"]["action"]["enum"].as_array().unwrap().iter().any(|v| v == "restrict");
+        assert!(!restrict(&browse_relay::surface::labs(local_specs(), |_| false)), "a tool list hides a Labs action that's off");
+        assert!(restrict(&cli), "the CLI still takes it");
+        assert_eq!(with_labs(local_specs(), local_specs()).iter().find(|s| s.name == "tabs").unwrap().input_schema["properties"]["action"]["enum"], local_specs().iter().find(|s| s.name == "tabs").unwrap().input_schema["properties"]["action"]["enum"], "a listed Labs action isn't added twice");
     }
 
     #[test]

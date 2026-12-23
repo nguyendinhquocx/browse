@@ -23,8 +23,11 @@ import {
   HUMAN_INPUT_KEY,
   IDLE_MINUTES_KEY,
   LABS_HOLD_KEY,
+  LABS_INPUT_FRAME_KEY,
   LABS_PDF_KEY,
   LABS_PROFILE_NAMES_KEY,
+  LABS_RESTRICT_TABS_KEY,
+  LABS_STALE_SNAPSHOT_KEY,
   MUTE_TABS_KEY,
   agentGroupCollapse,
   agentGrouping,
@@ -64,6 +67,9 @@ function Settings() {
   const [labsPdf, setLabsPdf] = createStored(LABS_PDF_KEY, labToggle)
   const [labsProfileNames, setLabsProfileNames] = createStored(LABS_PROFILE_NAMES_KEY, labToggle)
   const [labsHold, setLabsHold] = createStored(LABS_HOLD_KEY, labToggle)
+  const [labsStaleSnapshot, setLabsStaleSnapshot] = createStored(LABS_STALE_SNAPSHOT_KEY, labToggle)
+  const [labsRestrictTabs, setLabsRestrictTabs] = createStored(LABS_RESTRICT_TABS_KEY, labToggle)
+  const [labsInputFrame, setLabsInputFrame] = createStored(LABS_INPUT_FRAME_KEY, labToggle)
   const [storedName] = createStored(BROWSER_NAME_KEY, (value) => (typeof value === "string" ? value : ""))
 
   // The name saves when the field loses focus or on Enter, not on every key: each change reconnects to the relay.
@@ -257,6 +263,38 @@ function Settings() {
         >
           <Switch hideLabel checked={labsHold() === "on"} onChange={(on) => setLabsHold(on ? "on" : "off")}>
             Press and hold
+          </Switch>
+        </Row>
+        <Row
+          label="Fresh snapshot on stale refs"
+          description="Experimental. When the page changed and an agent's ref no longer points at the same element, the failed action also returns a new snapshot, so the agent can retry without asking for one."
+        >
+          <Switch
+            hideLabel
+            checked={labsStaleSnapshot() === "on"}
+            onChange={(on) => setLabsStaleSnapshot(on ? "on" : "off")}
+          >
+            Fresh snapshot on stale refs
+          </Switch>
+        </Row>
+        <Row
+          label="Narrow an open tab's sites"
+          description="Experimental. An agent can limit a tab that's already open, including one you lent, to fewer sites. It can only narrow the list, never widen it, and only when the page you're on is in it. After that, leaving the list is stopped or sends the tab to a blank page, even from your own click or a form that redirects, and what was on the page can be lost. A lent tab drops the list when you take it back."
+        >
+          <Switch
+            hideLabel
+            checked={labsRestrictTabs() === "on"}
+            onChange={(on) => setLabsRestrictTabs(on ? "on" : "off")}
+          >
+            Narrow an open tab's sites
+          </Switch>
+        </Row>
+        <Row
+          label="Iframe option for input tools"
+          description="Experimental. Agents can name the iframe an element is in when they click, fill, type, press, select or hover, the same way they already can when running JavaScript, instead of writing one long selector that steps into the iframe."
+        >
+          <Switch hideLabel checked={labsInputFrame() === "on"} onChange={(on) => setLabsInputFrame(on ? "on" : "off")}>
+            Iframe option for input tools
           </Switch>
         </Row>
       </Section>

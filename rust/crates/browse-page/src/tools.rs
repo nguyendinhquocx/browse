@@ -51,7 +51,7 @@ impl Tool for PageTool {
         // Every call is bounded as a whole, so a browser or relay that stops answering can't hold it past its
         // timeout (each tool's own waits finish well inside this).
         let limit = overall_limit(self.name, &args);
-        let (hint_ctx, tab) = (ctx.clone(), args.get("tab").cloned());
+        let (hint_ctx, tab, call_args) = (ctx.clone(), args.get("tab").cloned(), args.clone());
         match tokio::time::timeout(limit, async {
             // Input tools are refused before any CDP work. `read_only` waits for a tab that is still reconnecting
             // or being restored, so its wait is inside the same timeout as the call.
@@ -60,12 +60,16 @@ impl Tool for PageTool {
             {
                 ctx.check_input(tab, self.name, self.name == "scroll").await?;
             }
+            let args = actions::frame_arg(&ctx, self.name, args).await?;
             (self.handler)(ctx, args).await
         })
         .await
         {
             Ok(Ok(output)) => Ok(output),
-            Ok(Err(error)) => Ok(ToolOutput::error(page::call_error(&hint_ctx, tab.as_ref(), error).await)),
+            Ok(Err(error)) => {
+                let fresh = crate::stale::fresh_snapshot(&hint_ctx, &call_args, &error).await;
+                Ok(ToolOutput::error(page::call_error(&hint_ctx, tab.as_ref(), error).await + fresh.as_deref().unwrap_or("")))
+            }
             Err(_) => Ok(ToolOutput::error(page::overall_timeout(&hint_ctx, tab.as_ref(), self.name, limit).await)),
         }
     }
@@ -513,12 +517,13 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             // pressing Enter so a passkey prompt opened by form submission is preserved.
             let mut armed = false;
             for field in &fields {
-                let mut typed = false;
+                let (mut typed, attachment) = (false, c.page.attachment());
                 let mut result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
                 // Another extension's autofill menu can take focus and the debugger; once browse is back, retry, but
                 // only if no text was typed yet: the page may already have it, and typing it again fires a second input.
-                if let Err(error) = &result && is_retryable_input_interrupt(error) && !typed {
+                if let Err(error) = &result && !typed && target::retry_after_interrupt(&c.page, &c.tab_state, &field.spec, error, attachment).await {
                     result = fill_one_scoped(c, input, field, timeout, force, &mut armed, &mut typed).await;
+                    result = result.map_err(|error| if typed { error } else { target::interrupt_error(&c.page, &field.spec.label(), error, attachment) });
                 } else if let Err(error) = &result && typed && error.to_string().contains(snapshot::INTERRUPTED_COMMAND) {
                     let label = field.spec.label();
                     result = Err(anyhow!("Typing into {label} was cut off when another extension's UI took the debugger. The text may already be in the field, so browse didn't type it again; check the field before retrying."));
@@ -544,12 +549,6 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         })
     })
     .await
-}
-
-fn is_retryable_input_interrupt(error: &anyhow::Error) -> bool {
-    crate::page::is_stale(error)
-        || error.to_string().contains("navigated or re-rendered")
-        || error.to_string().contains(snapshot::INTERRUPTED_COMMAND)
 }
 
 async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, armed: &mut bool, typed: &mut bool) -> Result<Value> {
@@ -625,7 +624,7 @@ async fn fill_one(
                 {
                     input.click(at, "left", 1).await?;
                 }
-                let state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
+                let state = actions::prepare_fill(&c.page, input, &resolved.element, point, &kind, &text).await?;
                 match state.as_str() {
                     Some("needsinput") => {
                         // Input goes to whatever has focus: make sure that is the field.
@@ -722,7 +721,7 @@ async fn focus_target_with_retry(
 ) -> Result<Option<Value>> {
     let mut armed = false;
     match focus_target(c, input, args, arm_after_resolve, Some(&mut armed)).await {
-        Err(error) if allow_retry && (!arm_after_resolve || armed) && is_retryable_input_interrupt(&error) => {
+        Err(error) if allow_retry && (!arm_after_resolve || armed) && target::is_input_interrupt(&error) => {
             if arm_after_resolve {
                 browse_core::with_protected_ui_eviction(c.page.tab(), focus_target(c, input, args, false, None)).await
             } else {
@@ -750,7 +749,7 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                 // automatically refreshes a stale isolated world after on-demand recovery.
                 let _ = c.page.call_value(&c.page.main_frame(), "frameInfo", vec![], false).await?;
             }
-            browse_core::with_protected_ui_eviction(c.page.tab(), input.type_text(&text, delay)).await?;
+            browse_core::with_protected_ui_eviction(c.page.tab(), input.enter_text(&text, delay, bool_arg(&args, "insert"))).await?;
             if submit {
                 input.press("Enter").await?;
             }
@@ -2168,6 +2167,14 @@ mod tests {
         assert_eq!(entries.iter().find(|(op, _)| op == "key:a").map(|(_, a)| *a), Some(true), "{entries:?}");
         let enters: Vec<bool> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, a)| *a).collect();
         assert!(!enters.is_empty() && enters.iter().all(|&a| !a), "submit Enter must run without eviction: {entries:?}");
+
+        // 2b. Issue #689: `insert` (execute's keyboard.insertText) inserts the whole text in one step, with no keys.
+        log.lock().unwrap().clear();
+        let out = type_tool.call(ctx.clone(), json!({ "tab": 1, "selector": "#email", "text": "hello", "insert": true })).await.unwrap();
+        assert!(!out.is_error, "{}", text_of(&out));
+        let entries = log.lock().unwrap().clone();
+        let typed: Vec<(String, bool)> = entries.into_iter().filter(|(op, _)| op.starts_with("key:") || op.starts_with("insert:")).collect();
+        assert_eq!(typed, vec![("insert:hello".to_string(), true)], "one insert with eviction armed, no key events");
 
         // 3. press({ selector, key: "Escape" }) retries focus_target once on INTERRUPTED_COMMAND while eviction is armed.
         log.lock().unwrap().clear();

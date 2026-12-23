@@ -6,8 +6,13 @@
 
 use browse_core::ToolSpec;
 
-const INSTRUCTIONS: &str = include_str!("instructions.md");
-const EXECUTE_INSTRUCTIONS: &str = include_str!("instructions-execute.md");
+/// Short, always-in-context MCP instructions for clients without the Skills extension: points at
+/// `skill://browse/SKILL.md` (also served via `resources/read`) and keeps the minimum safety floor for clients that
+/// don't read MCP resources.
+const INSTRUCTIONS: &str = "browse drives the user's real browser. Read `skill://browse/SKILL.md` before acting. Open a tab with `navigate` (pass its `tab` to later calls), inspect with `snapshot`, try a visible page check once before `handoff`, complete logins and 2FA yourself when you have credentials or codes, and close tabs you opened when done.";
+const EXECUTE_INSTRUCTIONS: &str = "browse drives the user's real browser via `execute` (`page`, `snapshot()`, `ref()`, `handoff()`, `state`, `browse.<tool>()`). Read `skill://browse/SKILL.md` before calling it. Pass the returned `tab` between calls, try a visible page check once before `handoff()`, complete logins and 2FA yourself when you have credentials or codes, and close tabs you opened when done.";
+const SKILL: &str = concat!(include_str!("skill-plain.md"), "\n", include_str!("skill-rules.md"));
+const EXECUTE_SKILL: &str = concat!(include_str!("skill-execute.md"), "\n", include_str!("skill-rules.md"));
 const EXECUTE: &str = "execute";
 /// What clients without a code mode see: `execute` for the browser work, and the tools to look around and clean up.
 const EXECUTE_SURFACE: &[&str] = &[EXECUTE, "status", "tabs"];
@@ -68,9 +73,23 @@ pub fn labs(specs: Vec<ToolSpec>, on: impl Fn(&str) -> bool) -> Vec<ToolSpec> {
                         props.remove(arg);
                     }
             }
+            for (tool, action, lab) in crate::settings::LAB_ACTIONS {
+                if spec.name == tool && !on(lab) {
+                    without_action(&mut spec, action);
+                }
+            }
             spec
         })
         .collect()
+}
+
+/// Takes a Labs action out of a tool's `action` enum, and the description paragraph that starts with it.
+fn without_action(spec: &mut ToolSpec, action: &str) {
+    if let Some(values) = spec.input_schema.pointer_mut("/properties/action/enum").and_then(|v| v.as_array_mut()) {
+        values.retain(|v| v != action);
+    }
+    let lead = format!("`{action}`");
+    spec.description = spec.description.split("\n\n").filter(|p| !p.starts_with(&lead)).collect::<Vec<_>>().join("\n\n");
 }
 
 /// The MCP server instructions for a client.
@@ -78,6 +97,14 @@ pub fn instructions(client: &str, requested: Option<&str>) -> &'static str {
     match for_client(client, requested) {
         Surface::Plain => INSTRUCTIONS,
         Surface::Execute | Surface::All => EXECUTE_INSTRUCTIONS,
+    }
+}
+
+/// The MCP skill body for a client (the proxy adds frontmatter).
+pub fn skill(client: &str, requested: Option<&str>) -> &'static str {
+    match for_client(client, requested) {
+        Surface::Plain => SKILL,
+        Surface::Execute | Surface::All => EXECUTE_SKILL,
     }
 }
 
@@ -96,6 +123,20 @@ mod tests {
         let names = |list: Vec<ToolSpec>| list.into_iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(names(labs(all(), |_| false)), ["navigate"]);
         assert_eq!(names(labs(all(), |lab| lab == "pdf")), ["navigate", "pdf"]);
+    }
+
+    #[test]
+    fn labs_actions_are_listed_only_when_on() {
+        let tabs = || {
+            let schema = json!({ "type": "object", "properties": { "action": { "type": "string", "enum": ["list", "new", "close", "restrict"] } } });
+            vec![ToolSpec { name: "tabs".into(), description: "List tabs.\n\n`restrict` narrows one.".into(), input_schema: schema, output_schema: None }]
+        };
+        let off = labs(tabs(), |_| false);
+        assert_eq!(off[0].input_schema["properties"]["action"]["enum"], json!(["list", "new", "close"]));
+        assert_eq!(off[0].description, "List tabs.");
+        let on = labs(tabs(), |lab| lab == "restrictTabs");
+        assert_eq!(on[0].input_schema["properties"]["action"]["enum"], json!(["list", "new", "close", "restrict"]));
+        assert_eq!(on[0].description, "List tabs.\n\n`restrict` narrows one.");
     }
 
     #[test]
@@ -126,6 +167,9 @@ mod tests {
             assert!(instructions("opencode", None).contains("navigate"));
             assert!(instructions("cursor", None).contains("execute"));
             assert!(instructions("cursor", Some("plain")).contains("navigate"));
+            assert!(skill("opencode", None).contains("## Page verification screens"));
+            assert!(skill("cursor", None).contains("execute"));
+            assert!(skill("cursor", Some("plain")).contains("## Page verification screens"));
         }
         assert_eq!(names(tools(None, None, all())).len(), 6, "the CLI sees every tool");
     }

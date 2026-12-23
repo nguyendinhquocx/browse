@@ -25,6 +25,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[path = "drivers_tests.rs"]
 mod drivers_tests;
+#[path = "execute_tests.rs"] mod execute_tests;
 #[path = "ffext_tests.rs"]
 mod ffext_tests;
 #[path = "lifecycle_tests.rs"]
@@ -37,6 +38,8 @@ mod handoff_events_tests;
 mod protected_ui_tests;
 #[path = "surface_tests.rs"]
 mod surface_tests;
+#[path = "allowlist_tests.rs"]
+mod allowlist_tests;
 
 struct Harness {
     handle: RelayHandle,
@@ -157,6 +160,8 @@ impl Seen {
 struct TargetAnswers {
     queued: HashMap<i64, VecDeque<String>>,
     held: HashMap<i64, Arc<Notify>>,
+    /// Optional replacement for the browser's tab-id-to-page map in `tabs.pages`.
+    pages: Option<Value>,
     /// What `Page.enable` answers instead of succeeding, until the test clears it.
     refuse: Option<String>,
     /// Prefix for synthetic targetIds (defaults to "T").
@@ -211,6 +216,7 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                     let tabs = params["tabIds"].as_array().into_iter().flatten().filter_map(Value::as_i64);
                     let windows: serde_json::Map<String, Value> = tabs.clone().map(|tab| (tab.to_string(), json!(500 + tab))).collect();
                     let pages: serde_json::Map<String, Value> = tabs.map(|tab| (tab.to_string(), json!({ "url": format!("https://example.com/now/{tab}"), "title": "Now" }))).collect();
+                    let pages = urls.lock().unwrap().pages.clone().unwrap_or(Value::Object(pages));
                     json!({ "windows": windows, "pages": pages })
                 }
                 "debugger.attach" => json!({}),
@@ -528,29 +534,6 @@ async fn serves_the_tool_api_behind_the_token() {
     assert!(listed.get("currentSession").is_none() && listed.get("sessions").is_none(), "{listed}");
     let (_, tabs) = http(port, "POST", "/tools/call", Some(&token), Some(json!({ "name": "tabs", "arguments": {} }))).await;
     assert_eq!(text(&tabs), json!({ "tabs": [] }));
-}
-
-#[tokio::test]
-async fn navigation_respects_the_tab_allowlist() {
-    let h = harness().await;
-    let relay = h.handle.relay.clone();
-    let socket = pair_with_token(h.handle.port(), &h.paths, "profile-e").await;
-    let (seen, events) = fake_extension(socket, 9);
-    events.send(json!({ "method": "ready" })).unwrap();
-    eventually("the browser", || relay.st().connected()).await;
-    let browser = h.handle.browser();
-    let strict = TabOptions { allowed_origins: Some(vec!["Example.com".into()]), ..TabOptions::default() };
-    let refused = browser.open_tab(Some("https://evil.test/"), &strict).await.unwrap_err();
-    assert!(refused.to_string().contains("allowlist"), "{refused}");
-    assert!(seen.commands("tabs.create").is_empty());
-    let tab = browser.open_tab(None, &strict).await.unwrap();
-    assert_eq!(tab.options.allowed_origins, Some(vec!["example.com".to_string()]), "the allowlist is normalized");
-    let cdp = browser.cdp(tab.tab).await.unwrap();
-    let error = cdp.send("Page.navigate", json!({ "url": "http://10.0.0.1/" }), None).await.unwrap_err();
-    assert!(matches!(error, CdpError::Protocol(m) if m.contains("allowlist")));
-    events.send(json!({ "method": "debugger.event", "params": { "tabId": 9, "method": "Page.frameNavigated", "params": { "frame": { "id": "T9", "url": "https://evil.test/" } } } })).unwrap();
-    eventually("the tab to be sent back", || seen.cdp("Page.navigate").iter().any(|c| c["params"]["params"]["url"] == "about:blank")).await;
-    assert!(relay.st().tabs[&9].warnings[0].contains("Domain allowlist"), "the tab carries the news to its next call");
 }
 
 /// A navigate call whose page the allowlist sends back ends with the allowlist's error right away; other calls keep
@@ -1678,7 +1661,7 @@ async fn a_cancelled_call_stops() {
 
     let waiting = {
         let relay = relay.clone();
-        let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30 }));
+        let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30, "bogus": true }));
         tokio::spawn(async move { crate::serve::call_tool_keyed(&relay, call, None, Some("key-1".into())).await })
     };
     eventually("the handoff", || relay.st().handoffs.contains_key(&tab)).await;
@@ -1689,6 +1672,7 @@ async fn a_cancelled_call_stops() {
     assert_eq!((status, &cancelled["stopped"]), (200, &json!(true)), "{cancelled}");
     let stopped = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap().unwrap();
     assert!(stopped.is_error && text(&stopped).contains("cancelled"), "{}", text(&stopped));
+    assert!(!text(&stopped).contains("Ignored:"), "{}", text(&stopped));
     eventually("the card to come down", || !relay.st().handoffs.contains_key(&tab)).await;
     eventually("the tab to go idle", || !relay.st().tab_busy(tab)).await;
 
