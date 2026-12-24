@@ -69,7 +69,7 @@ pub async fn locate(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<
                 tokio::time::sleep(RETRY).await;
                 continue;
             }
-            Err(Prepare::Detached) => bail!("{} kept re-rendering or detaching from the page; take a new snapshot and retry", describe(&resolved, spec)),
+            Err(Prepare::Detached) => return Err(target::miss(format!("{} kept re-rendering or detaching from the page; take a new snapshot and retry", describe(&resolved, spec)))),
             Err(Prepare::Failed(error)) => return Err(error),
         }
     }
@@ -99,7 +99,7 @@ pub async fn ensure_reachable(page: &Arc<TabPage>, tab_state: &PageTab, input: &
                 tokio::time::sleep(RETRY).await;
                 continue;
             }
-            Err(Prepare::Detached) => bail!("{} kept re-rendering or detaching from the page; take a new snapshot and retry", describe(&resolved, spec)),
+            Err(Prepare::Detached) => return Err(target::miss(format!("{} kept re-rendering or detaching from the page; take a new snapshot and retry", describe(&resolved, spec)))),
             Err(Prepare::Failed(error)) => return Err(error),
         }
     }
@@ -124,7 +124,7 @@ async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved
                             "stable" => "keeps moving (it is animating)",
                             other => other,
                         };
-                        return Err(Prepare::Failed(anyhow!("{name} {reason}; waited {} ms", options.timeout.as_millis())));
+                        return Err(Prepare::Failed(target::miss(format!("{name} {reason}; waited {} ms", options.timeout.as_millis()))));
                     }
                     tokio::time::sleep(RETRY).await;
                 }
@@ -133,7 +133,7 @@ async fn prepare(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved
     }
     match reach(page, input, resolved, deadline, options, true).await? {
         Some(point) => Ok(point),
-        None => Err(Prepare::Failed(anyhow!("{name} has no visible box to click"))),
+        None => Err(Prepare::Failed(target::miss(format!("{name} has no visible box to click")))),
     }
 }
 
@@ -200,11 +200,11 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                 }
                 if hit_attempts >= HIT_RETRIES || Instant::now() >= deadline {
                     let animating = if moving { " (it is still moving: it is animating)" } else { "" };
-                    return Err(Prepare::Failed(anyhow!(
+                    return Err(Prepare::Failed(target::miss(format!(
                         "Can't reach {name}: {cover} is on top of it at ({:.0}, {:.0}){animating}. Close or dismiss what covers it (for example press Escape, or click its close button), scroll, or pass force: true to send the input anyway.",
                         page_point.x,
                         page_point.y
-                    )));
+                    ))));
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
@@ -338,7 +338,7 @@ pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: I
         let state = page.call_element(&resolved.element, "checkStates", vec![v(["visible", "enabled", "editable"])], true).await?;
         match state.as_str().unwrap_or("ok") {
             "ok" => return Ok(()),
-            "notconnected" => bail!("{} was removed from the page; take a new snapshot", resolved.label),
+            "notconnected" => return Err(target::miss(format!("{} was removed from the page; take a new snapshot", resolved.label))),
             missing => {
                 if Instant::now() >= deadline {
                     let reason = match missing {
@@ -347,7 +347,7 @@ pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: I
                         "editable" => "is read-only",
                         other => other,
                     };
-                    bail!("{} {reason}; waited {} ms", if resolved.label.is_empty() { "the field" } else { &resolved.label }, timeout.as_millis());
+                    return Err(target::miss(format!("{} {reason}; waited {} ms", if resolved.label.is_empty() { "the field" } else { &resolved.label }, timeout.as_millis())));
                 }
                 tokio::time::sleep(RETRY).await;
             }
@@ -392,6 +392,20 @@ pub(crate) async fn hold_arg(ctx: &browse_core::ToolContext, args: &Value, count
             Ok(ctx.browser.lab_enabled(tab, HOLD_LAB).await.then_some(ms as u64))
         }
         _ => Ok(None),
+    }
+}
+
+/// The Labs feature `shiftEnter` on type belongs to (`browse_relay::settings::LAB_ARGS`).
+pub(crate) const SHIFT_ENTER_LAB: &str = "shiftEnter";
+const SHIFT_ENTER_OFF: &str = "shiftEnter on type is a browse Labs feature and it's off in this browser. The user can turn on \"Shift+Enter for new lines\" under labs on the browse extension's options page. Until then, type each line and press \"Shift+Enter\" between them.";
+
+/// type's `shiftEnter`: newlines become Shift+Enter instead of Enter, refused while its Labs feature is off.
+pub(crate) async fn shift_enter_arg(ctx: &browse_core::ToolContext, args: &Value) -> Result<bool> {
+    match args.get("shiftEnter") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if ctx.browser.lab_enabled(browse_core::require_tab(args)?, SHIFT_ENTER_LAB).await => Ok(true),
+        Some(Value::Bool(true)) => bail!("{SHIFT_ENTER_OFF}"),
+        Some(_) => bail!("shiftEnter must be true or false"),
     }
 }
 

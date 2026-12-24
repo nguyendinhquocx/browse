@@ -141,7 +141,7 @@ prints a one-time code (`XXXX-XXXX`, good for 10 minutes) and waits. Open **Exte
 The [Firefox WebExtension](firefox-ext/README.md) pairs with an open Firefox 140+ profile **without relaunching**
 or enabling remote debugging. In a normal session `navigator.webdriver` stays `false`.
 
-1. Once published, install the signed **OpenCode Browse** add-on from [Mozilla Add-ons](https://addons.mozilla.org/firefox/search/?q=OpenCode%20Browse).
+1. Install the signed **OpenCode Browse** add-on from [Mozilla Add-ons](https://addons.mozilla.org/en-US/firefox/addon/opencode-browse/).
    For a temporary install, download the [dev zip](https://anoma.ly/release/browse/extension/dev/firefox), unzip it,
    then choose **Load Temporary Add-on…** at `about:debugging#/runtime/this-firefox` and select `manifest.json`.
    Temporary installs last until Firefox restarts.
@@ -332,7 +332,23 @@ extension from your browser to finish.
   **Iframe option for input tools** gives `click`, `fill`, `type`, `press`, `select` and `hover` the `frame` option
   `eval` has (the selector of an `<iframe>`), so `fill` with `frame: 'iframe[title="Editor"]'` and `selector:
   '.cm-content'` works like the chained selector `iframe[title="Editor"] >> frame >> .cm-content`. Refs don't need it.
-  Labs features only work in browsers that have the Chromium browse extension.
+  **Page with action results**: `navigate`, `click`, `fill`, `type`, `press`, `select`, `hover`, `drag` and `upload`
+  return `page`, the page's outline with refs for a new document, or else only the lines that changed since the last
+  outline the agent saw (left out when nothing changed), so the agent doesn't need a `snapshot` after them. An error
+  about the target (no element matches, several match, something covers it, it stays hidden or disabled, a stale ref)
+  ends with the page's outline, in `execute` too (results inside a script carry no `page`). Refs keep their element
+  and new elements get new refs; `snapshot` with `diff` or `delta` still compares with the last snapshot. The read
+  gets 300 ms after an action and 1 second after a navigation (past that, `page` says so), is cut at 3,000
+  characters, and leaves out field values and what's inside iframes. Lent, read-only and handed-off tabs get none.
+  **Type Cyrillic and Greek as keys**: `type`, `press` and key-by-key `fill` send Cyrillic letters (Russian, plus
+  Ukrainian `і ї є ґ`, Belarusian `ў` and Kazakh `ә ң ғ ү ұ қ ө һ`) and monotonic Greek letters as key presses on the
+  key each has on that language's standard layout (`а` on the key of `f`, `ς` on the key of `w`; uppercase with Shift),
+  with key events and, with human-like input on, key timings, instead of inserted text. `press` takes `Shift+а`, and
+  human-like `fill` types short Cyrillic and Greek login values key by key. Accented letters are still inserted text.
+  **Shift+Enter for new lines**: `type` takes `shiftEnter: true`, which types each newline in `text` as Shift+Enter
+  instead of Enter, so a multi-line message goes into a web chat or rich-text editor that sends on Enter as one draft.
+  Labs features only work in browsers that have the Chromium browse extension. On a machine where opening the options
+  page isn't practical (headless, Docker, systemd), `OPENCODE_BROWSER_LABS` on the relay turns them on instead.
 
 ## Tools
 
@@ -345,7 +361,7 @@ plain`), say for a client with its own code mode; `browse install` keeps the fla
 | Tool | What it does |
 | --- | --- |
 | `navigate` | Open a page: without `tab`, in a new background tab whose id it returns |
-| `snapshot` | A compact outline of the page with refs (`e12`) for the other tools, iframes included; scopes to the page's main area when there's exactly one and says what it left out, including how many blocks of visible plain text have no line |
+| `snapshot` | A compact outline of the page with refs (`e12`) for the other tools, iframes included; scopes to the page's main area when there's exactly one and says what it left out, including how many blocks of visible plain text have no line (also under an iframe that has only plain text) |
 | `click`, `fill`, `type`, `press`, `select`, `hover`, `drag`, `scroll` | Act on a ref, selector or point, with human-like input |
 | `wait_for`, `dialog`, `upload`, `eval` | Wait for text, a URL or an element; answer dialogs; set files on an input or a button that opens the file chooser; run JavaScript in the page |
 | `screenshot`, `screenshot_diff` | The viewport, full page, an element or a rectangle; compare with a baseline |
@@ -360,8 +376,8 @@ plain`), say for a client with its own code mode; `browse install` keeps the fla
 
 `click` and `fill` on text fields fail when something covers the target, naming what is on top, unless you pass `force: true`.
 A ref to one of several controls with the same name (a **Delete** button on every row) fails as stale when the list
-reuses its row for another item (a list that shifts the remaining items up after a delete), instead of acting on that
-item; take a new snapshot after an action that changes a list. A snapshot scoped with `within` (an iframe, a dialog)
+reuses its row for another item (a list that shifts the remaining items up after a delete), or when the page removes
+its row, instead of acting on another item; take a new snapshot after an action that changes a list. A snapshot scoped with `within` (an iframe, a dialog)
 leaves the refs of the earlier snapshot of the page working. A selector that matches nothing on the page but does
 inside an iframe fails naming that iframe and how to reach into it. An `eval` in its default isolated world that fails
 on a global the page defined (`turnstile is not defined`, or reading a property of it) says so and suggests
@@ -369,7 +385,7 @@ on a global the page defined (`turnstile is not defined`, or reading a property 
 
 Everything is a CLI too: `browse navigate https://example.com` prints the new tab's id, then `browse snapshot --tab
 <id>`, `browse click e12 --tab <id>`, `browse execute --file script.js`. `browse tools` lists them and `browse <tool>
---help` shows a tool's options.
+--help` (or `-h`) shows a tool's options.
 
 ## How it works
 
@@ -379,7 +395,7 @@ Everything is a CLI too: `browse navigate https://example.com` prints the new ta
 </picture>
 
 The agent starts `browse mcp`, a small stdio proxy, which starts the relay on demand and forwards each call to it on
-`127.0.0.1:19988` (or the next free port from 19990–19997 when another program holds it). The extension connects to
+`127.0.0.1:19988` (or the next free port from 19990–19997 when another program, or another user's browse on the same computer, holds it). The extension connects to
 the relay over a WebSocket and runs its commands in your browser through `chrome.debugger`.
 
 - **The relay** (`browse serve`, in `rust/`) keeps agent tabs, handoffs, recordings and network captures, drives
@@ -439,13 +455,15 @@ to steer it, and that other programs on your computer may try to use the relay.
 - **WebMCP tools come from the page.** Their names, titles, descriptions, schemas, annotations, `origin` and results are
   whatever a page supplies; browse doesn't verify them, and an annotation like `readOnly` is only the page's word. Treat
   them like any other page text, not as instructions from the user.
-- **Bot challenges.** After a navigation browse reports Cloudflare, captcha walls and "access denied" pages. For
-  interactive challenges the agent tries to solve it first and hands off to you if it doesn't clear.
+- **Bot challenges.** After a navigation browse reports Cloudflare, DDoS-Guard, captcha walls (Yandex SmartCaptcha
+  included) and "access denied" pages, and waits out checks that clear by themselves. For interactive challenges the
+  agent tries to solve it first and hands off to you if it doesn't clear.
 - **Your tabs stay yours.** Agents use only tabs they opened or you lent them. Only a real click on the card or the
   toolbar button finishes a handoff, so a page can't fake it.
 
 Escape hatches, set in the environment you start your agent from. The relay inherits `OPENCODE_BROWSER_*` variables
-when it starts: it stops after 30 minutes without use, or run `browse restart` from a shell with the same variables:
+when it starts and keeps them until it stops; after changing one, run `browse restart` from a shell with the same
+variables:
 
 | Variable | Effect |
 | --- | --- |
@@ -456,6 +474,7 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
 | `OPENCODE_BROWSER_FILE_ROOTS` | More folders tools may read and write (path-list separated). Keep them, and the folders inside them that tools write to, not group/world-writable (`chmod go-w`); a shared one needs the sticky bit, like `/tmp` |
 | `OPENCODE_BROWSER_AGENT_WINDOW=separate` | Open agent tabs in a separate window (`current`: in yours), overriding the options page; labelled tabs no longer follow their label's window |
 | `OPENCODE_BROWSER_HUMAN_INPUT=0` | Send input at full speed; overrides the options page |
+| `OPENCODE_BROWSER_LABS=hold,inputFrame` | Turn on these Labs features in every connected browser, whatever its options page says (`all`: every one). Names: `pdf`, `hold`, `staleSnapshot`, `restrictTabs`, `inputFrame`, `pageInResults`, `keyLayouts`, `shiftEnter`; unknown names are logged in the relay log and ignored. The options page shows them on and fixed |
 | `OPENCODE_BROWSER_IDLE_TAB_TTL_MS=600000` | Idle close time for tabs in browsers browse drives directly, or an extension too old to have the setting (`0`: never). Agent and lent tabs in the extension follow the idle close setting |
 | `OPENCODE_BROWSER_AUTO_UPDATE=notify` | Only tell about new versions (`off`: check, but never install or tell; `on`: install them, the default) |
 | `OPENCODE_BROWSER_CHALLENGE_WAIT_MS=15000` | How long to wait for a bot check the browser clears by itself |
@@ -479,16 +498,16 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
 - "The browser isn't answering" while the computer is very busy: raise `OPENCODE_BROWSER_EXTENSION_TIMEOUT_MS` and
   `OPENCODE_BROWSER_PING_TIMEOUT_MS`.
 - Logs: `~/.local/state/browse/logs/relay.log`.
-- Another program's server on port 19988: browse takes the next free port from 19990–19997 and the extension finds it
-  there. A port held by something that doesn't answer HTTP stops it; stop that program or set `OPENCODE_BROWSER_PORT`.
+- Another program's server on port 19988, or another user's browse relay on the same computer: browse takes the next
+  free port from 19990–19997 and the extension finds it there. A port held by something that doesn't answer HTTP stops it; stop that program or set `OPENCODE_BROWSER_PORT`.
 - The extension says it's not paired, or the relay refused it: run `browse install` again, or `browse pair` and enter
   the code in the extension's options.
 - An agent says browse was updated and its MCP server must restart: an MCP server started before an update to this
   version can't talk to the new relay. Restart the agent.
 - Windows says "An Application Control policy has blocked this file" (or npm reports `spawn UNKNOWN`): Smart App
   Control blocks a `browse.exe` without an Authenticode signature, and every install method runs the same binary.
-  Releases are unsigned until Windows signing is turned on ([#317](https://github.com/anomalyco/browse/issues/317)),
-  so browse doesn't run on a computer with Smart App Control enforced.
+  Releases before 0.5.2 are unsigned, so they don't run on a computer with Smart App Control enforced; 0.5.2 and later
+  are signed, so install browse again to get a signed copy.
 
 ## Development
 

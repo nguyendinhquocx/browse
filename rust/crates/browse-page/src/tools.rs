@@ -65,9 +65,12 @@ impl Tool for PageTool {
         })
         .await
         {
-            Ok(Ok(output)) => Ok(output),
+            Ok(Ok(output)) => Ok(crate::outline::with_page(&hint_ctx, self.name, &call_args, output).await),
             Ok(Err(error)) => {
-                let fresh = crate::stale::fresh_snapshot(&hint_ctx, &call_args, &error).await;
+                let fresh = match crate::stale::fresh_snapshot(&hint_ctx, &call_args, &error).await {
+                    Some(fresh) => Some(fresh),
+                    None => crate::outline::on_miss(&hint_ctx, &call_args, &error).await,
+                };
                 Ok(ToolOutput::error(page::call_error(&hint_ctx, tab.as_ref(), error).await + fresh.as_deref().unwrap_or("")))
             }
             Err(_) => Ok(ToolOutput::error(page::overall_timeout(&hint_ctx, tab.as_ref(), self.name, limit).await)),
@@ -190,9 +193,11 @@ where
     c.page.ensure_no_dialog()?;
     let before = aftermath::before(&c.ctx, &c.page).await;
     let human = human_enabled(&c.ctx, &c.page).await;
+    let layouts = c.ctx.browser.lab_enabled(c.page.tab(), crate::input::LAYOUTS_LAB).await;
     let mut base = Map::new();
     let outcome = {
         let mut input = Input::new(&c.page, human).await;
+        input.set_layouts(layouts);
         let outcome = action(c, &mut input, &mut base).await;
         if outcome.as_ref().err().map(|e| e.downcast_ref::<Interrupted>().is_none()).unwrap_or(false) {
             input.reset().await;
@@ -476,10 +481,10 @@ struct Field {
 /// Maximum length for typing sensitive/login fills key-by-key instead of `insertText`.
 const MAX_TYPED_FILL_CHARS: usize = 64;
 
-fn is_typable_fill_text(text: &str) -> bool {
+fn is_typable_fill_text(text: &str, layouts: bool) -> bool {
     !text.is_empty()
-        && text.len() <= MAX_TYPED_FILL_CHARS
-        && text.chars().all(|c| c.is_ascii() && !c.is_ascii_control() && crate::input::char_definition(c).is_some())
+        && text.chars().count() <= MAX_TYPED_FILL_CHARS
+        && text.chars().all(|c| !c.is_control() && crate::input::char_definition_in(c, layouts).is_some())
 }
 
 fn parse_field(value: &Value) -> Result<Field> {
@@ -612,11 +617,12 @@ async fn fill_one(
             browse_core::with_protected_ui_eviction(c.page.tab(), async {
                 let label = target_label(&field.spec, &resolved.label);
                 let text = field.value.clone().unwrap_or_default();
-                // Type short printable ASCII values key-by-key into login/credential/OTP fields when human input is on,
-                // keeping ordinary text fills fast (Input.insertText) and falling back for long/non-ASCII/control values.
+                // Type short printable values key-by-key into login/credential/OTP fields when human input is on (ASCII,
+                // plus Cyrillic and Greek with their Labs feature on), keeping ordinary text fills fast (Input.insertText)
+                // and falling back for long values, control characters and characters with no key.
                 let typed_fill = input.human()
                     && kind == "input"
-                    && is_typable_fill_text(&text)
+                    && is_typable_fill_text(&text, input.layouts())
                     && c.page.call_element(&resolved.element, "isLoginField", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
                 if typed_fill
                     && let Some(at) = point
@@ -739,14 +745,14 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let submit = bool_arg(&args, "submit");
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
+            input.set_shift_enter(actions::shift_enter_arg(&c.ctx, &args).await?);
             if Spec::from_args(&args).is_some() {
                 if let Some(target) = focus_target_with_retry(c, input, &args, true, true).await? {
                     out.insert("target".into(), target);
                 }
             } else {
-                // Require a live non-evicting probe before arming eviction so a bare `type` on a cached page
-                // cannot evict a pre-existing prompt whose detach event hasn't arrived yet; `call_value`
-                // automatically refreshes a stale isolated world after on-demand recovery.
+                // A live non-evicting probe first, so a bare `type` on a cached page can't evict a prompt whose detach
+                // event hasn't arrived yet; `call_value` refreshes a stale isolated world after on-demand recovery.
                 let _ = c.page.call_value(&c.page.main_frame(), "frameInfo", vec![], false).await?;
             }
             browse_core::with_protected_ui_eviction(c.page.tab(), input.enter_text(&text, delay, bool_arg(&args, "insert"))).await?;
@@ -1571,6 +1577,17 @@ mod tests {
         let text = text_of(&output);
         assert!(text.contains("CDP was used") && !text.contains("read-only"), "{text}");
         assert_eq!(browser.cdp_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn login_fills_type_cyrillic_and_greek_only_with_their_lab_on() {
+        assert!(is_typable_fill_text("hunter2!", false));
+        assert!(!is_typable_fill_text("пароль", false));
+        assert!(is_typable_fill_text("Пароль1", true));
+        assert!(is_typable_fill_text(&"ж".repeat(MAX_TYPED_FILL_CHARS), true), "the limit counts characters, not bytes");
+        assert!(!is_typable_fill_text(&"ж".repeat(MAX_TYPED_FILL_CHARS + 1), true));
+        assert!(!is_typable_fill_text("café", true));
+        assert!(!is_typable_fill_text("a\nb", true));
     }
 
     /// The keyboard path finds the same option selectOptions would, and only when it names exactly one.
