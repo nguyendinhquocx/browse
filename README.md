@@ -286,7 +286,8 @@ extension from your browser to finish.
   dismissed only a few times before browse stops and reports it, so you can take over. An `Escape` that dismisses such
   a popup isn't passed on to the page, so a form in the page's own dialog stays open. When a click itself opens such a
   popup (by focusing a field) before browse hears back, `click` says the page may already have the click, so the agent
-  checks the page instead of clicking again.
+  checks the page instead of clicking again. If such a popup interrupts `click` before the mouse press, browse clicks
+  again by itself; if it interrupts the press, `click` says the click didn't finish.
 - **Uploads.** Large files, or sites that reject copied files, work when the browser is on the same computer and the
   extension has "Allow access to file URLs" turned on in the browser's extensions page (browse → Details): that lets
   the extension read files on this computer, and browse only hands it files from its file roots. Otherwise browse
@@ -344,7 +345,7 @@ extension from your browser to finish.
   Ukrainian `і ї є ґ`, Belarusian `ў` and Kazakh `ә ң ғ ү ұ қ ө һ`) and monotonic Greek letters as key presses on the
   key each has on that language's standard layout (`а` on the key of `f`, `ς` on the key of `w`; uppercase with Shift),
   with key events and, with human-like input on, key timings, instead of inserted text. `press` takes `Shift+а`, and
-  human-like `fill` types short Cyrillic and Greek login values key by key. Accented letters are still inserted text.
+  human-like `fill` types short Cyrillic and Greek input values key by key. Accented letters are still inserted text.
   **Shift+Enter for new lines**: `type` takes `shiftEnter: true`, which types each newline in `text` as Shift+Enter
   instead of Enter, so a multi-line message goes into a web chat or rich-text editor that sends on Enter as one draft.
   Labs features only work in browsers that have the Chromium browse extension. On a machine where opening the options
