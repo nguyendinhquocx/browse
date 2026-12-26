@@ -6,6 +6,8 @@
 //! - Keys and text go to the context holding focus (following focused `<iframe>`s down).
 //! - A press is held back until its release, and both go out in one `input.performActions` (with the time between
 //!   them as a pause): Firefox only counts consecutive clicks (`dblclick`) within one action sequence.
+//! - A release with a click count of n repeats the click n times in that same `input.performActions`: Firefox resets
+//!   its click count at the start of every command, so clicks sent one command each never count past 2.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +18,7 @@ use serde_json::{Value, json};
 use crate::BiDiError;
 use crate::tab::Shared;
 
-const HIT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const HIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A press with no release by then is sent on its own, so the page sees it.
 const LONE_PRESS: Duration = Duration::from_millis(1_000);
 const MAX_HOLD_MS: u128 = 10_000;
@@ -69,6 +71,8 @@ pub(crate) struct InputState {
     at: Option<(FrameId, f64, f64)>,
     /// Cached top-frame viewport dimensions on frameless tabs so moves skip per-step `HIT_TEST` evals.
     viewport: Option<(f64, f64)>,
+    /// Documents whose focus behavior browse's sandbox fills in while they have no focus.
+    pub(crate) watched: crate::focus::Watched,
 }
 
 impl InputState {
@@ -109,6 +113,13 @@ fn move_to(x: f64, y: f64, duration: u64) -> Value {
 
 fn button_action(kind: &str, button: u8) -> Value {
     json!({ "type": kind, "button": button })
+}
+
+/// `count` clicks of `button`, each held for `hold` ms, for one action sequence (so Firefox counts them up to `count`).
+fn clicks(button: u8, hold: u64, count: u32) -> impl Iterator<Item = Value> {
+    (0..count.max(1)).flat_map(move |_| {
+        [button_action("pointerDown", button), json!({ "type": "pause", "duration": hold }), button_action("pointerUp", button)]
+    })
 }
 
 fn keyboard(actions: Vec<Value>) -> Value {
@@ -157,6 +168,16 @@ const DRAGGABLE: &str = "function (x, y) { let el = document.elementFromPoint(x,
 /// HTML5 drag and drop with one shared `DataTransfer`: synthetic, because Firefox never ends a native drag that
 /// `input.performActions` starts.
 const SYNTHETIC_DRAG: &str = "function (fx, fy, tx, ty) { const at = (x, y) => document.elementFromPoint(x, y); let src = at(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return \"not-draggable\"; const dt = new DataTransfer(); const fire = (el, type, x, y) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, dataTransfer: dt })); if (!fire(src, \"dragstart\", fx, fy)) return \"cancelled\"; const dst = at(tx, ty) || document.body; fire(dst, \"dragenter\", tx, ty); const accepted = !fire(dst, \"dragover\", tx, ty); if (accepted) fire(dst, \"drop\", tx, ty); fire(src, \"dragend\", tx, ty); return accepted ? \"dropped\" : \"rejected\"; }";
+
+/// The first half of a drag between two documents: `dragstart` on the source, which is kept (with its `DataTransfer`)
+/// for `DRAG_END`. Answers the status, then `effectAllowed` and the data as type/value pairs for `DRAG_DROP`.
+const DRAG_START: &str = "function (fx, fy) { let src = document.elementFromPoint(fx, fy); while (src && !src.draggable) src = src.parentElement; if (!src) return [\"not-draggable\"]; const dt = new DataTransfer(); if (!src.dispatchEvent(new DragEvent(\"dragstart\", { bubbles: true, cancelable: true, composed: true, clientX: fx, clientY: fy, dataTransfer: dt }))) return [\"cancelled\"]; globalThis.__browseDrag = { src, dt }; const out = [\"started\", dt.effectAllowed]; for (const type of dt.types) if (type !== \"Files\") out.push(type, dt.getData(type)); return out; }";
+
+/// The drop in the target document, with a `DataTransfer` carrying the source's data.
+const DRAG_DROP: &str = "function (tx, ty, effect, data) { const dt = new DataTransfer(); for (let i = 0; i + 1 < data.length; i += 2) dt.setData(data[i], data[i + 1]); try { dt.effectAllowed = effect; } catch {} const fire = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, clientX: tx, clientY: ty, dataTransfer: dt })); const dst = document.elementFromPoint(tx, ty) || document.body; fire(dst, \"dragenter\"); const accepted = !fire(dst, \"dragover\"); if (accepted) fire(dst, \"drop\"); return accepted ? \"dropped\" : \"rejected\"; }";
+
+/// `dragend` on the source `DRAG_START` kept.
+const DRAG_END: &str = "function (x, y) { const drag = globalThis.__browseDrag; delete globalThis.__browseDrag; if (drag) drag.src.dispatchEvent(new DragEvent(\"dragend\", { bubbles: true, cancelable: false, composed: true, clientX: x, clientY: y, dataTransfer: drag.dt })); }";
 
 /// Cached top-frame viewport dimensions, read once via a lightweight eval (no `elementFromPoint`/`getComputedStyle`).
 async fn top_viewport(shared: &Shared, refresh: bool) -> Option<(f64, f64)> {
@@ -288,6 +309,7 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
             flush(shared).await?;
             let Some(button) = button_code(button) else { return Ok(()) };
             let route = route(shared, x, y).await;
+            crate::focus::watch(shared, &route.context).await;
             let (lx, ly) = route.local(x, y);
             let seq = {
                 let mut state = shared.input.lock().unwrap();
@@ -317,7 +339,7 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
             });
             Ok(())
         }
-        PointerEvent::Up { x, y, button, .. } => {
+        PointerEvent::Up { x, y, button, click_count, .. } => {
             let Some(button) = button_code(button) else { return Ok(()) };
             let press = {
                 let mut state = shared.input.lock().unwrap();
@@ -336,11 +358,7 @@ pub(crate) async fn pointer(shared: &Arc<Shared>, event: PointerEvent) -> Driver
                 let hold = press.at.elapsed().as_millis().min(MAX_HOLD_MS) as u64;
                 let mut actions: Vec<Value> =
                     shared.input.lock().unwrap().move_to(&press.route.context, press.x, press.y).into_iter().collect();
-                actions.extend([
-                    button_action("pointerDown", button),
-                    json!({ "type": "pause", "duration": hold }),
-                    button_action("pointerUp", button),
-                ]);
+                actions.extend(clicks(button, hold, click_count));
                 return perform(shared, &press.route.context, vec![mouse(actions)]).await;
             }
             flush(shared).await?;
@@ -453,13 +471,17 @@ pub(crate) async fn key(shared: &Arc<Shared>, event: &KeyEvent) -> DriverResult<
     flush(shared).await?;
     let value = key_value(event)?;
     let context = focused(shared).await;
+    crate::focus::watch(shared, &context).await;
     let kind = if event.down { "keyDown" } else { "keyUp" };
-    perform(shared, &context, vec![keyboard(vec![json!({ "type": kind, "value": value })])]).await
+    perform(shared, &context, vec![keyboard(vec![json!({ "type": kind, "value": value })])]).await?;
+    crate::focus::activate(shared, &context, &event.key).await;
+    Ok(())
 }
 
 pub(crate) async fn insert_text(shared: &Arc<Shared>, text: &str) -> DriverResult<()> {
     flush(shared).await?;
     let context = focused(shared).await;
+    crate::focus::watch(shared, &context).await;
     let inserted = shared.sandbox_call(&context, INSERT_TEXT, &[json!(text)]).await;
     if matches!(&inserted, Ok(result) if result.get("value") == Some(&Value::Bool(true))) {
         return Ok(());
@@ -513,14 +535,53 @@ pub(crate) async fn drag(
         return Ok(DragOutcome::NotDraggable);
     }
     perform(shared, &route.context, vec![mouse(vec![move_to(fx, fy, 0)])]).await?;
-    let outcome = shared
-        .sandbox_call(&route.context, SYNTHETIC_DRAG, &[json!(fx), json!(fy), json!(tx), json!(ty)])
-        .await?;
-    perform(shared, &route.context, vec![mouse(vec![move_to(tx, ty, 0)])]).await?;
-    Ok(match outcome.get("value").and_then(Value::as_str) {
-        Some("not-draggable") => DragOutcome::NotDraggable,
-        _ => DragOutcome::Dropped,
-    })
+    let end = if shared.has_child_frames() { self::route(shared, to.0, to.1).await } else { route.clone() };
+    let outcome = if end.context == route.context {
+        let outcome = shared
+            .sandbox_call(&route.context, SYNTHETIC_DRAG, &[json!(fx), json!(fy), json!(tx), json!(ty)])
+            .await?;
+        outcome.get("value").and_then(Value::as_str).unwrap_or_default().to_string()
+    } else {
+        cross_frame_drag(shared, &route, &end, (fx, fy), to).await?
+    };
+    let (ex, ey) = end.local(to.0, to.1);
+    perform(shared, &end.context, vec![mouse(vec![move_to(ex, ey, 0)])]).await?;
+    drag_outcome(&outcome)
+}
+
+/// A drag whose drop target is in another document than its source: each document gets its own `DataTransfer`, the
+/// target's carrying the data the source's `dragstart` set (files aside).
+async fn cross_frame_drag(shared: &Shared, from: &Route, to: &Route, (fx, fy): (f64, f64), page_to: (f64, f64)) -> DriverResult<String> {
+    let started = shared.sandbox_call(&from.context, DRAG_START, &[json!(fx), json!(fy)]).await?;
+    let items: Vec<String> = started
+        .get("value")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(|item| item.get("value").and_then(Value::as_str).unwrap_or_default().to_string()).collect())
+        .unwrap_or_default();
+    let Some((status, rest)) = items.split_first() else { return Ok(String::new()) };
+    if status != "started" {
+        return Ok(status.clone());
+    }
+    let (effect, data) = rest.split_first().map(|(effect, data)| (effect.clone(), data.to_vec())).unwrap_or_default();
+    let (tx, ty) = to.local(page_to.0, page_to.1);
+    let dropped = shared.sandbox_call(&to.context, DRAG_DROP, &[json!(tx), json!(ty), json!(effect), json!(data)]).await;
+    let (sx, sy) = from.local(page_to.0, page_to.1);
+    let ended = shared.sandbox_call(&from.context, DRAG_END, &[json!(sx), json!(sy)]).await;
+    let dropped = dropped?;
+    ended?;
+    Ok(dropped.get("value").and_then(Value::as_str).unwrap_or_default().to_string())
+}
+
+/// What the drag scripts answered, as the caller sees it: a drop the page cancelled or didn't accept is an error, not a
+/// drop.
+fn drag_outcome(outcome: &str) -> DriverResult<DragOutcome> {
+    match outcome {
+        "dropped" => Ok(DragOutcome::Dropped),
+        "not-draggable" => Ok(DragOutcome::NotDraggable),
+        "cancelled" => Err(DriverError::Refused("the page cancelled the drag".into())),
+        "rejected" => Err(DriverError::Refused("nothing under the drop point accepted the drop".into())),
+        _ => Err(DriverError::Protocol("unexpected drag outcome".into())),
+    }
 }
 
 #[cfg(test)]
@@ -555,12 +616,31 @@ mod tests {
     }
 
     #[test]
+    fn only_accepted_drops_count_as_dropped() {
+        assert_eq!(drag_outcome("dropped").unwrap(), DragOutcome::Dropped);
+        assert_eq!(drag_outcome("not-draggable").unwrap(), DragOutcome::NotDraggable);
+        assert!(matches!(drag_outcome("rejected"), Err(DriverError::Refused(_))));
+        assert!(matches!(drag_outcome("cancelled"), Err(DriverError::Refused(_))));
+        assert!(matches!(drag_outcome(""), Err(DriverError::Protocol(_))));
+    }
+
+    #[test]
     fn routes_keep_points_in_the_viewport() {
         let route = Route { context: FrameId::from("c"), dx: 100.0, dy: 50.0, width: 300.0, height: 150.0 };
         assert_eq!(route.local(150.0, 60.0), (50.0, 10.0));
         assert_eq!(route.local(10.0, 10.0), (0.0, 0.0));
         assert_eq!(route.local(1000.0, 1000.0), (299.0, 149.0));
         assert_eq!(Route::top(&FrameId::from("t")).local(5000.0, -3.0), (5000.0, 0.0));
+    }
+
+    #[test]
+    fn a_click_count_repeats_the_click_in_one_sequence() {
+        let types = |count| clicks(0, 40, count).map(|a| a["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(types(1), ["pointerDown", "pause", "pointerUp"]);
+        assert_eq!(types(0), ["pointerDown", "pause", "pointerUp"]);
+        assert_eq!(types(3).len(), 9);
+        assert_eq!(types(3)[6..], ["pointerDown", "pause", "pointerUp"]);
+        assert!(clicks(2, 40, 2).all(|a| a["type"] == "pause" && a["duration"] == 40 || a["button"] == 2));
     }
 
     #[test]

@@ -572,6 +572,9 @@ async fn frameless_tab_skips_per_key_and_per_move_sandbox_evals() {
     let oob = oob_once.clone();
 
     let fake = Fake::new(move |method, params| match method {
+        "script.callFunction" if params["functionDeclaration"].as_str().unwrap_or("").contains("focusWatch") => {
+            Some(Ok(json!({ "type": "success", "result": { "type": "undefined" } })))
+        }
         "script.callFunction" => {
             let call = vc.fetch_add(1, Ordering::SeqCst);
             let (w, h) = if call == 0 { (1280, 800) } else { (800, 600) };
@@ -598,12 +601,17 @@ async fn frameless_tab_skips_per_key_and_per_move_sandbox_evals() {
     fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
     let tab = attach(&fake).await;
 
-    // Keystrokes on a frameless page must emit 0 script.callFunction evals.
+    // Keystrokes on a frameless page emit no per-key script.callFunction evals: only the document's one-time focus
+    // watch.
     let key_down = KeyEvent { down: true, key: "a".into(), code: "KeyA".into(), text: "a".into(), modifiers: Modifiers::NONE, mac: false };
     let key_up = KeyEvent { down: false, ..key_down.clone() };
-    tab.key(key_down).await.unwrap();
-    tab.key(key_up).await.unwrap();
-    assert_eq!(fake.sent("script.callFunction").len(), 0, "frameless key input must not invoke FOCUSED");
+    for _ in 0..3 {
+        tab.key(key_down.clone()).await.unwrap();
+        tab.key(key_up.clone()).await.unwrap();
+    }
+    let calls = fake.sent("script.callFunction");
+    assert_eq!(calls.len(), 1, "frameless key input must not invoke FOCUSED");
+    assert!(calls[0]["functionDeclaration"].as_str().unwrap_or("").contains("focusWatch"));
 
     // 10 consecutive mouse moves must invoke at most 1 lightweight viewport-size read and 0 elementFromPoint/getComputedStyle calls.
     for i in 1..=10 {
@@ -612,13 +620,13 @@ async fn frameless_tab_skips_per_key_and_per_move_sandbox_evals() {
             .unwrap();
     }
     let calls = fake.sent("script.callFunction");
-    assert_eq!(calls.len(), 1, "expected 1 cached viewport read across 10 moves, got {}", calls.len());
-    let decl = calls[0]["functionDeclaration"].as_str().unwrap_or("");
+    assert_eq!(calls.len(), 2, "expected 1 cached viewport read across 10 moves, got {}", calls.len() - 1);
+    let decl = calls[1]["functionDeclaration"].as_str().unwrap_or("");
     assert!(!decl.contains("elementFromPoint") && !decl.contains("getComputedStyle"), "unexpected HIT_TEST on frameless page: {decl}");
 
     // An out-of-bounds error after window shrink triggers a 1-time viewport refresh and retries clamped.
     tab.pointer(PointerEvent::Move { x: 1100.0, y: 750.0, modifiers: Modifiers::NONE }).await.unwrap();
-    assert_eq!(fake.sent("script.callFunction").len(), 2, "OOB should refresh cached viewport once");
+    assert_eq!(fake.sent("script.callFunction").len(), 3, "OOB should refresh cached viewport once");
     let last_action = fake.sent("input.performActions").last().unwrap().clone();
     assert_eq!(last_action["actions"][0]["actions"][0]["x"], 799.0);
     assert_eq!(last_action["actions"][0]["actions"][0]["y"], 599.0);
@@ -653,4 +661,37 @@ async fn tab_with_child_iframe_still_runs_focused_and_hit_test() {
         .collect();
     assert!(decls.iter().any(|d| d.contains("activeElement")), "expected FOCUSED eval when child frame present: {decls:?}");
     assert!(decls.iter().any(|d| d.contains("elementFromPoint")), "expected HIT_TEST eval when child frame present: {decls:?}");
+}
+
+#[tokio::test]
+async fn going_back_to_the_url_without_its_fragment_reports_the_new_url() {
+    // Firefox sends no event for `/#x` back to `/`; the driver reads the URL itself.
+    let fake = Fake::new(|method, _| match method {
+        "script.callFunction" => Some(Ok(json!({ "type": "success", "result": { "type": "string", "value": "http://a/" } }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/#x", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+    let mut events = tab.events();
+    assert!(tab.traverse_history(-1).await.unwrap());
+    assert_eq!(tab.frames().await.unwrap()[0].url, "http://a/");
+    loop {
+        if let PageEvent::UrlChanged { frame, url } = next(&mut events).await {
+            assert_eq!((frame.as_str(), url.as_str()), ("top", "http://a/"));
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_history_step_to_another_document_is_left_to_its_events() {
+    // The old document still answers while the new one loads: only a fragment-only change is taken from it.
+    let fake = Fake::new(|method, _| match method {
+        "script.callFunction" => Some(Ok(json!({ "type": "success", "result": { "type": "string", "value": "http://c/" } }))),
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/#x", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+    assert!(tab.traverse_history(-1).await.unwrap());
+    assert_eq!(tab.frames().await.unwrap()[0].url, "http://a/#x");
 }

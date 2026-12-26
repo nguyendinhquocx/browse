@@ -425,6 +425,74 @@ pub async fn wait_editable(page: &Arc<TabPage>, resolved: &Resolved, deadline: I
     }
 }
 
+/// One end of a drag after locating it: the label to report (for a ref or selector) and the page point.
+pub(crate) struct DragEnd {
+    pub label: Option<Value>,
+    pub at: Point,
+}
+
+/// Finds both ends of a drag. Finding `to` scrolls it into view, which can move `from` away from the point found
+/// for it, and a press there would pick up whatever scrolled under it (#773). So when `from` moved, it is scrolled
+/// back into view as little as possible and both ends are found again; when finding `to` then moves `from` once
+/// more, the two don't fit on screen together and the drag fails rather than pressing something else.
+pub(crate) async fn drag_ends(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, from: (Option<&Spec>, Option<Point>), to: (Option<&Spec>, Option<Point>), options: PointerOptions) -> Result<(DragEnd, DragEnd)> {
+    let to_options = PointerOptions { hit_test: false, ..options };
+    let (Some(from_spec), Some(to_spec)) = (from.0, to.0) else {
+        // A point stays where it is, so finding the one element can't move the other end.
+        let from_end = locate_end(page, tab_state, input, from, options, "from").await?;
+        let to_end = locate_end(page, tab_state, input, to, to_options, "to").await?;
+        return Ok((from_end, to_end));
+    };
+    let mut retried = false;
+    loop {
+        let (source, from_at) = locate(page, tab_state, input, from_spec, options).await?;
+        let before = page_box(page, &source).await;
+        let (target, to_at) = locate(page, tab_state, input, to_spec, to_options).await?;
+        if !box_moved(before, page_box(page, &source).await) {
+            let end = |spec: &Spec, resolved: &Resolved, at| DragEnd { label: Some(crate::tools::target_label(spec, &resolved.label)), at };
+            return Ok((end(from_spec, &source, from_at), end(to_spec, &target, to_at)));
+        }
+        if retried {
+            return Err(target::miss(format!(
+                "Can't drag {} onto {}: they don't fit on screen together, and scrolling to one moves the other out of view, so nothing was dragged. Make the viewport taller (emulate with viewport), zoom out, or drag in shorter steps.",
+                describe(&source, from_spec),
+                describe(&target, to_spec)
+            )));
+        }
+        // Back to `from` with as little scrolling as possible, so `to` stays on screen when both fit.
+        let _ = page.call_element(&source.element, "scrollIntoViewNearest", vec![], false).await;
+        retried = true;
+    }
+}
+
+/// One end of a drag given as a ref or selector (found and labelled) or as a point (used as is).
+async fn locate_end(page: &Arc<TabPage>, tab_state: &PageTab, input: &mut Input<'_>, end: (Option<&Spec>, Option<Point>), options: PointerOptions, name: &str) -> Result<DragEnd> {
+    match end {
+        (Some(spec), _) => {
+            let (resolved, at) = locate(page, tab_state, input, spec, options).await?;
+            Ok(DragEnd { label: Some(crate::tools::target_label(spec, &resolved.label)), at })
+        }
+        (None, Some(at)) => Ok(DragEnd { label: None, at }),
+        (None, None) => bail!("drag needs {name}: a ref, a selector, or x and y"),
+    }
+}
+
+/// The element's box (x, y, width, height) in page coordinates, through its iframes; None when it can't be read (it
+/// detached), which counts as moved.
+async fn page_box(page: &Arc<TabPage>, resolved: &Resolved) -> Option<[f64; 4]> {
+    let rect = page.call_element(&resolved.element, "rect", vec![], false).await.ok()?;
+    let local = Point { x: rect["x"].as_f64()?, y: rect["y"].as_f64()? };
+    let (corner, _) = page.offset_to_page(&resolved.element, local).await.ok()?;
+    Some([corner.x, corner.y, rect["width"].as_f64()?, rect["height"].as_f64()?])
+}
+
+fn box_moved(before: Option<[f64; 4]>, now: Option<[f64; 4]>) -> bool {
+    match (before, now) {
+        (Some(before), Some(now)) => moved(Some(before), now),
+        _ => true,
+    }
+}
+
 pub fn point_arg(args: &Value) -> Option<Point> {
     Some(Point { x: args.get("x")?.as_f64()?, y: args.get("y")?.as_f64()? })
 }
@@ -524,6 +592,28 @@ pub(crate) async fn frame_arg(ctx: &browse_core::ToolContext, tool: &str, mut ar
         map.remove("frame");
     }
     Ok(args)
+}
+
+/// Time `type` and `press` spend on their keys, on top of their timeout: human-like typing runs at about ten keys a
+/// second (a background tab no faster), and `delay` adds to every key. Without it a long text outlasted the limit
+/// meant for a browser that stopped answering and was left half typed.
+pub(crate) fn keys_ms(tool: &str, args: &Value) -> u64 {
+    const PER_KEY_MS: u64 = 250;
+    let flag = |key: &str| args.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let keys = match tool {
+        "type" if flag("insert") => 0,
+        "type" => args.get("text").and_then(Value::as_str).map_or(0, |t| t.chars().count() as u64),
+        "press" => {
+            let keys = match args.get("key") {
+                Some(Value::Array(keys)) => keys.len() as u64,
+                _ => 1,
+            };
+            keys * args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100)
+        }
+        _ => return 0,
+    } + u64::from(tool == "type" && flag("submit"));
+    let delay = if tool == "type" { args.get("delay").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 2_000.0) as u64 } else { 0 };
+    keys.saturating_mul(PER_KEY_MS + delay)
 }
 
 /// press's keys. A lone untargeted Escape that evicts another extension's popup is spent on it (issue #649): the page

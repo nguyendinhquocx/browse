@@ -272,7 +272,7 @@ extension from your browser to finish.
   with `keepOpen`, so it keeps them all open until an agent or you close them.
 - **Hand an agent one of your tabs** by clicking the toolbar button on it. The badge shows **ON**; click again to take
   it back. While an agent works the badge reads **RUN**, and **WAIT** when it needs you. The button always works: a
-  click while an agent runs takes the tab back. The browser's debugging bar (**Cancel**, or **OK** in some browsers)
+  click while an agent runs stops it and takes the tab back, and a tab an agent opened stays open as your own. The browser's debugging bar (**Cancel**, or **OK** in some browsers)
   disconnects browse from every tab; browse shows a notification when that happens, and clicking the browse button on a
   tab lends it again. Chrome's own pages, the Web Store included, can't be lent.
 - **Handoffs:** the page shows a small card with the site's origin. Do the human part, then click **Continue** on the
@@ -487,7 +487,8 @@ variables:
 ## Troubleshooting
 
 - `browse status` shows the install, the agents browse is set up in, updates, the relay, the extension and agent tabs,
-  and says what to do when the extension is missing, unpaired, closed or out of date. A tab waiting on you is marked
+  and says what to do when the extension is missing, unpaired, closed or out of date, or when another program holds
+  the port pinned with `OPENCODE_BROWSER_PORT` (`--json` puts that in `relay.error`). A tab waiting on you is marked
   `waiting on you: <message>`, and `browse status --json` or `browse tabs` gives the message and when the handoff
   started (`handoff.message`, `handoff.startedAt`). Agents get the same from the `status` and `tabs` tools.
   `browse show <tab>` brings that tab to the front, as clicking browse's handoff notification does (with no tab, the

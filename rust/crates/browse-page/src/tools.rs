@@ -17,6 +17,7 @@ use crate::input::{Input, Interrupted};
 use crate::eval;
 use crate::emulate::emulate;
 use crate::schemas::*;
+use crate::scrolling;
 use crate::upload::upload;
 use crate::webmcp::webmcp;
 use crate::navigation::{self, NavResult, WaitUntil};
@@ -49,7 +50,7 @@ impl Tool for PageTool {
     async fn call(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         let args = if args.is_null() { json!({}) } else { args };
         // Every call is bounded as a whole, so a browser or relay that stops answering can't hold it past its
-        // timeout (each tool's own waits finish well inside this).
+        // timeout (each tool's own waits finish well inside this; `type` and `press` also get time for every key).
         let limit = overall_limit(self.name, &args);
         let (hint_ctx, tab, call_args) = (ctx.clone(), args.get("tab").cloned(), args.clone());
         match tokio::time::timeout(limit, async {
@@ -110,7 +111,7 @@ fn overall_limit(name: &str, args: &Value) -> Duration {
         "upload" => 120_000,
         _ => ACTION_TIMEOUT_MS,
     };
-    let mut ms = args.get("timeout").and_then(Value::as_u64).unwrap_or(default_ms).max(default_ms.min(10_000));
+    let mut ms = (timeout_arg(args, default_ms).as_millis() as u64).max(default_ms.min(10_000));
     if name == "wait_for" {
         ms += args.get("ms").and_then(Value::as_u64).unwrap_or(0).min(120_000);
     }
@@ -119,11 +120,14 @@ fn overall_limit(name: &str, args: &Value) -> Duration {
         let fields = args.get("fields").and_then(Value::as_array).map(Vec::len).unwrap_or(1).max(1) as u64;
         ms = ms.saturating_mul(fields);
     }
+    ms = ms.saturating_add(actions::keys_ms(name, args));
     Duration::from_millis(ms.min(600_000) + 10_000)
 }
 
 pub(crate) fn timeout_arg(args: &Value, default_ms: u64) -> Duration {
-    Duration::from_millis(args.get("timeout").and_then(Value::as_u64).unwrap_or(default_ms).clamp(0, 300_000))
+    // 0 means no limit, as in Playwright: wait as long as any single call may (5 minutes).
+    let ms = args.get("timeout").and_then(Value::as_u64).unwrap_or(default_ms);
+    Duration::from_millis(if ms == 0 { 300_000 } else { ms.min(300_000) })
 }
 
 pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -190,7 +194,7 @@ pub(crate) async fn run_action<F>(c: &Ctx, options: AfterOptions, action: F) -> 
 where
     F: for<'a, 'b> FnOnce(&'a Ctx, &'a mut Input<'b>, &'a mut Map<String, Value>) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>,
 {
-    c.page.ensure_no_dialog()?;
+    c.page.ensure_no_dialog().await?;
     let before = aftermath::before(&c.ctx, &c.page).await;
     let human = human_enabled(&c.ctx, &c.page).await;
     let layouts = c.ctx.browser.lab_enabled(c.page.tab(), crate::input::LAYOUTS_LAB).await;
@@ -326,7 +330,7 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
     if c.page.dialog().is_some() && c.page.blocking_dialog().is_none() {
         c.page.wait_until(Duration::from_secs(3), Duration::from_millis(50), |page| page.dialog().is_none()).await;
     }
-    c.page.ensure_no_dialog()?;
+    c.page.ensure_no_dialog().await?;
     let before = aftermath::before(&c.ctx, &c.page).await;
     let mut out = Map::new();
     let nav = match action {
@@ -771,6 +775,14 @@ async fn select_options(c: &Ctx, element: &crate::page::Element, options: &[Valu
     // Options that load late get a short wait; a select whose options are all there fails fast with them listed.
     let deadline = std::time::Instant::now() + timeout.min(Duration::from_millis(500));
     loop {
+        // selectOptions only checks the option, so a select disabled by its own attribute would still change.
+        if select_disabled(c, element).await {
+            if std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            bail!("The select is disabled");
+        }
         let result = c.page.call_element(element, "selectOptions", vec![v(options)], true).await?;
         match result.as_str() {
             Some("error:optionsnotfound") if std::time::Instant::now() < deadline => {}
@@ -796,6 +808,18 @@ async fn select_options(c: &Ctx, element: &crate::page::Element, options: &[Valu
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Whether the `<select>` (or the one a label points at) is disabled, by its own attribute or a disabled fieldset.
+/// False when it cannot be read, so selectOptions reports what is wrong.
+async fn select_disabled(c: &Ctx, element: &crate::page::Element) -> bool {
+    const DECLARATION: &str = r#"function (element) {
+        const label = element instanceof HTMLLabelElement ? element : element.closest && element.closest("label");
+        const select = element instanceof HTMLSelectElement ? element : label && label.control;
+        return select instanceof HTMLSelectElement && select.matches(":disabled");
+    }"#;
+    let args = [DriverArg::Ref(element.handle.clone())];
+    c.page.call_helpers_fn(&element.frame, DECLARATION, &args, true, false).await.ok().and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 /// Reads a `<select>`: whether it is a single select, its current index, and each option's value and state. None
@@ -907,11 +931,7 @@ async fn select_by_key(c: &Ctx, input: &mut Input<'_>, element: &crate::page::El
         }
         let mut buf = [0u8; 4];
         input.type_text(ch.encode_utf8(&mut buf), 0.0).await?;
-        let landed = select_state(c, element).await.and_then(|state| state["selectedIndex"].as_i64());
-        if landed == Some(target_index as i64) {
-            return Ok(Some(json!([target["value"].clone()])));
-        }
-        return Ok(None);
+        return Ok(key_landed(c, element, target_index).await.then(|| json!([target["value"].clone()])));
     }
     // On macOS, ArrowDown/Up on a closed `<select>` opens the native popup menu instead of moving `selectedIndex`.
     if input.mac() {
@@ -930,11 +950,16 @@ async fn select_by_key(c: &Ctx, input: &mut Input<'_>, element: &crate::page::El
         return Ok(None);
     }
     input.press(key).await?;
-    let landed = select_state(c, element).await.and_then(|state| state["selectedIndex"].as_i64());
-    if landed != Some(target_index as i64) {
-        return Ok(None);
+    Ok(key_landed(c, element, target_index).await.then(|| json!([target["value"].clone()])))
+}
+
+/// Whether the key press left the select on `target_index`. A select that can no longer be read because its frame
+/// went on to another document (a jump menu navigating on change) counts as landed: setting it again would fail.
+async fn key_landed(c: &Ctx, element: &crate::page::Element, target_index: usize) -> bool {
+    match select_state(c, element).await {
+        Some(state) => state["selectedIndex"].as_i64() == Some(target_index as i64),
+        None => c.page.document_changed(element, Duration::from_millis(500)).await,
     }
-    Ok(Some(json!([target["value"].clone()])))
 }
 
 async fn select(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
@@ -997,23 +1022,13 @@ async fn drag(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let options = pointer_options(&args, true);
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
-            let from = match &from_spec {
-                Some(spec) => {
-                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
-                    out.insert("from".into(), target_label(spec, &resolved.label));
-                    at
+            let (from, to) = actions::drag_ends(&c.page, &c.tab_state, input, (from_spec.as_ref(), from_point), (to_spec.as_ref(), to_point), options).await?;
+            for (key, end) in [("from", &from), ("to", &to)] {
+                if let Some(label) = &end.label {
+                    out.insert(key.into(), label.clone());
                 }
-                None => from_point.unwrap(),
-            };
-            let to = match &to_spec {
-                Some(spec) => {
-                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, PointerOptions { hit_test: false, ..options }).await?;
-                    out.insert("to".into(), target_label(spec, &resolved.label));
-                    at
-                }
-                None => to_point.unwrap(),
-            };
-            let outcome = input.drag(from, to, steps).await?;
+            }
+            let outcome = input.drag(from.at, to.at, steps).await?;
             if outcome == DragOutcome::Dropped {
                 out.insert("html5".into(), json!(true));
             }
@@ -1096,28 +1111,30 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
                     }
                 };
                 let chain_start = chain().await?;
+                let room = scrolling::has_room(&start, dx, dy);
+                let goal = if element.is_none() { scrolling::goal(&start, dx, dy) } else { None };
                 input.wheel(at, dx, dy).await?;
-                let chain_moved = settle_scroll(&chain, &chain_start).await?;
                 // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at
-                // once, when nothing moved but there was room to.
-                let room = if dy > 0.0 {
-                    start["y"].as_f64().unwrap_or(0.0) + start["clientHeight"].as_f64().unwrap_or(0.0) < start["height"].as_f64().unwrap_or(0.0) - 2.0
-                } else if dy < 0.0 {
-                    start["y"].as_f64().unwrap_or(0.0) > 0.0
-                } else if dx > 0.0 {
-                    start["x"].as_f64().unwrap_or(0.0) + start["clientWidth"].as_f64().unwrap_or(0.0) < start["width"].as_f64().unwrap_or(0.0) - 2.0
-                } else {
-                    start["x"].as_f64().unwrap_or(0.0) > 0.0
-                };
-                if chain_moved["x"] == chain_start["x"] && chain_moved["y"] == chain_start["y"] && room {
-                    input.wheel_direct(at, dx, dy).await?;
+                // once, when nothing moved but there was room to. A hidden tab gets its wheel late, so it waits
+                // longer before calling it dropped.
+                if room {
+                    let chain_moved = scrolling::settle_scroll(&chain, &chain_start, goal, scrolling::Patience::for_tab(&start)).await?;
+                    if chain_moved["x"] == chain_start["x"] && chain_moved["y"] == chain_start["y"] {
+                        input.wheel_direct(at, dx, dy).await?;
+                    }
                 }
             } else if let Some(resolved) = &element {
                 actions::scroll_into_view(&c.page, input, &resolved.element).await?;
             } else {
                 bail!("scroll needs deltaX/deltaY, to, or a ref/selector to scroll into view");
             }
-            let state = settle_scroll(&read, &start).await?;
+            // A wheel that can move what `read` reports is waited for as long as the tab needs, until it lands.
+            let wheeled = to.is_none() && (dx != 0.0 || dy != 0.0) && (element.is_none() || scrolls_itself) && scrolling::has_room(&start, dx, dy);
+            let (goal, patience) = match wheeled {
+                true => (scrolling::goal(&start, dx, dy), scrolling::Patience::for_tab(&start)),
+                false => (None, scrolling::Patience::VISIBLE),
+            };
+            let state = scrolling::settle_scroll(&read, &start, goal, patience).await?;
             let y = state["y"].as_f64().unwrap_or(0.0);
             let height = state["height"].as_f64().unwrap_or(0.0);
             let client = state["clientHeight"].as_f64().unwrap_or(0.0);
@@ -1130,34 +1147,6 @@ async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         })
     })
     .await
-}
-
-/// The scroll position once scrolling settles: it moved from `start` and held still for 150 ms, or it never moved
-/// within 400 ms; at most about 1.2 s.
-async fn settle_scroll<F, Fut>(read: &F, start: &Value) -> Result<Value>
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<Value>>,
-{
-    let began = std::time::Instant::now();
-    let mut state = read().await?;
-    let mut still_since = std::time::Instant::now();
-    while began.elapsed() < Duration::from_millis(1_200) {
-        let moved = state["x"] != start["x"] || state["y"] != start["y"];
-        if moved && still_since.elapsed() >= Duration::from_millis(150) {
-            break;
-        }
-        if !moved && began.elapsed() >= Duration::from_millis(400) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let next = read().await?;
-        if next["x"] != state["x"] || next["y"] != state["y"] {
-            still_since = std::time::Instant::now();
-        }
-        state = next;
-    }
-    Ok(state)
 }
 
 // eval
@@ -1208,7 +1197,7 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
     let main_world = world == "main";
     let timeout = timeout_arg(&args, 30_000);
-    c.page.ensure_no_dialog()?;
+    c.page.ensure_no_dialog().await?;
     let spec = Spec::from_args(&args);
     let arg = args.get("arg").cloned();
     let element = match &spec {
@@ -1387,6 +1376,10 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     c.page.release().await;
     let (value, hint) = match outcome? {
         eval::Outcome::Value(value) => (value, None),
+        eval::Outcome::Cut => {
+            let note = format!("the result has more than {} values (each typed array element counts); return less, or pick the fields you need", eval::MAX_VALUES);
+            return Ok(ToolOutput { structured_content: Some(json!({ "value": null, "truncated": note })), ..ToolOutput::text(format!("… [truncated: {note}]")) });
+        }
         eval::Outcome::Undefined { block } => {
             let hint = (block && !eval::has_return(&expression)).then_some(
                 "The code ran as statements and returned nothing: statements must `return` their result (e.g. `const t = document.title; return t`).",
@@ -1480,6 +1473,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use browse_core::{Browser, HandoffResult, TabDriver, TabId, TabInfo, TabState};
+
+    #[test]
+    fn zero_timeout_means_no_limit() {
+        let ms = |args: Value| timeout_arg(&args, ACTION_TIMEOUT_MS).as_millis() as u64;
+        assert_eq!([ms(json!({ "timeout": 0 })), ms(json!({ "timeout": 5000 })), ms(json!({})), ms(json!({ "timeout": 999_999 }))], [300_000, 5000, ACTION_TIMEOUT_MS, 300_000]);
+        assert!(overall_limit("click", &json!({ "timeout": 0 })) > Duration::from_secs(300));
+    }
 
     /// A browser whose only tab is read-only; CDP work is counted, so a refusal can be shown to come before it.
     #[derive(Default)]
@@ -2527,5 +2527,19 @@ mod tests {
             assert_eq!(ops.iter().any(|op| op.starts_with("key:")), want_keys, "{name}: keys: {ops:?}");
             assert_eq!(ops.iter().any(|op| op.starts_with("insert:")), want_insert, "{name}: insert: {ops:?}");
         }
+    }
+
+    #[test]
+    fn type_and_press_limits_grow_with_their_keys() {
+        let secs = |name: &str, args: Value| overall_limit(name, &args).as_secs();
+        assert_eq!(secs("type", json!({ "text": "short" })), 21);
+        // Human-like typing runs at about ten characters a second: 300 of them need more than the old flat 20 s.
+        assert_eq!(secs("type", json!({ "text": "a".repeat(300) })), 95);
+        assert_eq!(secs("type", json!({ "text": "a".repeat(300), "delay": 50 })), 110);
+        assert_eq!(secs("type", json!({ "text": "a".repeat(300), "insert": true })), 20, "inserted text is one step");
+        assert_eq!(secs("press", json!({ "key": ["Tab", "Tab", "Enter"], "count": 100 })), 95);
+        assert_eq!(secs("press", json!({ "key": "Enter" })), 20);
+        assert_eq!(secs("type", json!({ "text": "a".repeat(100_000) })), 610, "still capped");
+        assert_eq!(secs("click", json!({})), 20);
     }
 }

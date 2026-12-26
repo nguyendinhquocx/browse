@@ -669,6 +669,30 @@ async fn a_renewed_debugger_ends_the_tabs_network_capture() {
     eventually("the tab to be set up again", || relay.st().tabs.contains_key(&tab)).await;
 }
 
+/// A crashed page refuses commands, but once the user reloads it Chrome reports the recovery: the tab works again,
+/// with a fresh driver instead of the one that stopped at the crash.
+#[tokio::test]
+async fn a_crashed_tab_works_again_after_the_user_reloads_it() {
+    let (h, _seen, events) = connected("profile-crash-reload", 59).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let before = browser.tab_driver(tab).await.unwrap();
+    let page = |method: &str| json!({ "method": "debugger.event", "params": { "tabId": tab, "method": method, "params": {} } });
+
+    events.send(page("Inspector.targetCrashed")).unwrap();
+    eventually("the tab to be marked crashed", || relay.st().tabs.get(&tab).is_some_and(|t| t.crashed)).await;
+    let cdp = browser.cdp(tab).await.unwrap();
+    let refused = cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap_err();
+    assert!(refused.to_string().contains("Target crashed"), "{refused}");
+
+    events.send(page("Inspector.targetReloadedAfterCrash")).unwrap();
+    eventually("the tab to recover", || relay.st().tabs.get(&tab).is_some_and(|t| !t.crashed)).await;
+    cdp.send("Runtime.evaluate", json!({ "expression": "1" }), None).await.unwrap();
+    let after = browser.tab_driver(tab).await.unwrap();
+    assert!(!Arc::ptr_eq(&before, &after), "the driver that stopped at the crash is replaced");
+}
+
 /// Chrome can keep the extension's attachment through a reattach (an "already attached" answer, a worker restart) and
 /// doesn't announce the frames it already auto-attached there: the relay turns auto-attach off and on again, so
 /// cross-origin iframes come back instead of going missing from snapshots.
@@ -927,4 +951,28 @@ async fn navigation_focus_reassertion_is_discarded_when_handoff_disables_focus()
     let handoff_id = relay.st().handoffs[&tab].id.clone();
     events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
     assert_eq!(handoff_task.await.unwrap().unwrap().outcome, "continued");
+}
+
+/// Firefox can announce a popup without an opener twice: once when it opens, and again once the relay subscribes to it
+/// while attaching. The second announcement is the same tab, so it is adopted once, under one id.
+#[tokio::test]
+async fn a_popup_announced_twice_is_adopted_once() {
+    use self::drivers_tests::{FakeBrowser, register};
+
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let fake = FakeBrowser::new();
+    register(&relay, &fake).await;
+    let info = h.handle.browser().open_tab(Some("https://example.com/"), &TabOptions::default()).await.unwrap();
+    let opener = fake.opened()[0].clone();
+    let popup = fake.popup(&opener);
+    fake.announce(&popup, &opener);
+    let watched = relay.clone();
+    eventually("the popup to be adopted", || watched.st().tabs.values().any(|t| t.opener == Some(info.tab))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let adopted: Vec<i64> = relay.st().tabs.values().filter(|t| t.target_id == popup).map(|t| t.id).collect();
+    assert_eq!(adopted.len(), 1, "one tab, one id: {adopted:?}");
+    fake.announce(&popup, &opener);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(relay.st().tabs.values().filter(|t| t.target_id == popup).count(), 1, "a registered tab isn't adopted again");
 }

@@ -74,6 +74,8 @@ pub struct ExtensionTab {
     pub reattach_epoch: u64,
     /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
     pub child_frames: HashSet<String>,
+    /// A `Page.getFrameTree` is asking for the main frame after an event named a frame nobody announced.
+    pub frame_lookup: bool,
     /// The one CDP handle tools get for this attachment.
     pub cdp: Option<Arc<crate::cdp::TabCdp>>,
     /// Bumped when the tab's last call ends, so a later call cancels the pending "idle" presentation.
@@ -96,6 +98,7 @@ impl ExtensionTab {
             reattach_lock: Arc::new(tokio::sync::Mutex::new(())),
             reattach_epoch: 0,
             child_frames: HashSet::new(),
+            frame_lookup: false,
             cdp,
             idle_epoch: 0,
         }
@@ -156,6 +159,9 @@ pub struct DriverEntry {
     pub(crate) open_lock: tokio::sync::Mutex<()>,
     pub(crate) connected: AtomicBool,
     pub(crate) pump: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Targets being attached to as popups or lent tabs, not registered yet: a browser can announce a tab twice
+    /// (Firefox does for a popup without an opener once it's subscribed to), and the second must not adopt it again.
+    pub(crate) adopting: Mutex<HashSet<String>>,
 }
 
 impl DriverEntry {
@@ -174,10 +180,26 @@ impl DriverEntry {
             local,
             connected: AtomicBool::new(true),
             pump: Mutex::new(None),
+            adopting: Mutex::default(),
             windows: Mutex::new(DirectWindows::default()),
             open_lock: tokio::sync::Mutex::new(()),
             driver,
         }
+    }
+
+    /// Claims `target` for adoption; false when it's already being adopted.
+    pub(crate) fn begin_adopt(&self, target: &str) -> bool {
+        self.adopting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(target.to_string())
+    }
+
+    /// Whether `target` is being adopted.
+    pub(crate) fn adopting_has(&self, target: &str) -> bool {
+        self.adopting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(target)
+    }
+
+    /// Ends `target`'s adoption, once it's registered or given up.
+    pub(crate) fn end_adopt(&self, target: &str) {
+        self.adopting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(target);
     }
 
     pub fn connected(&self) -> bool {

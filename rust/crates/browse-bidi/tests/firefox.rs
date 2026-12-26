@@ -33,6 +33,7 @@ const FORM: &str = r#"<!doctype html><html><head><title>Form</title></head><body
 <select id="plan"><option value="free">Free</option><option value="pro">Pro plan</option></select>
 <button id="save" onclick="document.getElementById('out').textContent = 'saved ' + document.getElementById('email').value">Save</button>
 <button id="twice" ondblclick="this.textContent = 'double clicked'">Twice</button>
+<input id="subject" value="old draft text">
 <p id="out">nothing yet</p>
 <a href="/next">Next page</a>
 </main>
@@ -63,6 +64,10 @@ async fn snapshot_click_fill_and_refs() {
 
     h.ok("click", json!({ "selector": "#twice", "clickCount": 2 })).await;
     assert_eq!(h.eval("document.getElementById('twice').textContent").await, "double clicked");
+    // Firefox restarts its click count with every command: the three clicks must go out in one to select the line.
+    h.ok("click", json!({ "selector": "#subject", "clickCount": 3 })).await;
+    let selected = "(() => { const s = document.getElementById('subject'); return s.selectionStart + '-' + s.selectionEnd })()";
+    assert_eq!(h.eval(selected).await, "0-14");
 
     let again = h.ok("snapshot", json!({})).await;
     assert_eq!(ref_of(&again, "button \"Save\""), save);
@@ -342,6 +347,44 @@ async fn dialogs_pause_and_answer() {
     assert_eq!(h.eval("document.title").await, "alerted");
     let none = h.err("dialog", json!({ "action": "accept" })).await;
     assert!(none.to_lowercase().contains("no dialog"), "{none}");
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn html5_drags_between_a_page_and_its_iframes() {
+    let h = harness!();
+    let zone = |id: &str| format!(r#"<div id="{id}" style="width:200px;height:60px;border:1px solid" ondragover="event.preventDefault()" ondrop="event.preventDefault(); this.textContent = 'got ' + event.dataTransfer.getData('text/plain')">zone</div>"#);
+    let card = |id: &str, data: &str| format!(r#"<div id="{id}" draggable="true" style="width:120px;padding:20px;border:1px solid" ondragstart="event.dataTransfer.setData('text/plain', '{data}')">card</div>"#);
+    let inner = h.server.page("/inner", &format!("<!doctype html>{}{}", card("innercard", "inner card"), zone("innerzone")));
+    let cross = h.server.other_origin("/inner");
+    let url = h.server.page(
+        "/board",
+        &format!(
+            r#"<!doctype html>{}{}<div id="deaf" style="width:200px;height:60px">deaf</div>
+<iframe title="Same" src="{inner}" width="300" height="200"></iframe><iframe title="Cross" src="{cross}" width="300" height="200"></iframe>"#,
+            card("card", "card"),
+            zone("zone")
+        ),
+    );
+    h.json("navigate", json!({ "url": url, "waitUntil": "settle" })).await;
+
+    for frame in ["iframe[title=Same]", "iframe[title=Cross]"] {
+        let into = h.json("drag", json!({ "from": "#card", "to": format!("{frame} >> frame >> #innerzone") })).await;
+        assert_eq!(into["html5"], true, "{into}");
+        let got = h.ok("eval", json!({ "expression": "document.getElementById('innerzone').textContent", "frame": frame })).await;
+        assert_eq!(got, "\"got card\"", "{frame}");
+
+        h.ok("eval", json!({ "expression": "document.getElementById('zone').textContent = 'zone'" })).await;
+        let out = h.json("drag", json!({ "from": format!("{frame} >> frame >> #innercard"), "to": "#zone" })).await;
+        assert_eq!(out["html5"], true, "{out}");
+        assert_eq!(h.eval("document.getElementById('zone').textContent").await, "got inner card", "{frame}");
+    }
+
+    // A drop nothing accepts is an error, not a drop.
+    let error = h.err("drag", json!({ "from": "#card", "to": "#deaf" })).await;
+    assert!(error.contains("accepted the drop"), "{error}");
+    let error = h.err("drag", json!({ "from": "iframe[title=Same] >> frame >> #innercard", "to": "#deaf" })).await;
+    assert!(error.contains("accepted the drop"), "{error}");
     h.finish().await;
 }
 
@@ -744,4 +787,27 @@ async fn quit_closes_firefox() {
     let mut h = harness!();
     h.driver.quit().await.expect("browser.close");
     assert!(h.firefox.exited_within(Duration::from_secs(30)).await, "Firefox exits after quit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_and_focus_changes_work_in_a_background_tab() {
+    let h = harness!(Harness::start_background());
+    let url = h.server.page(
+        "/bg-form",
+        r#"<!doctype html><title>log:</title>
+<button id=save onclick="log('save')">Save</button>
+<button id=held onkeypress="event.preventDefault()" onclick="log('held')">Held</button>
+<input type=checkbox id=agree onchange="log('agree')">
+<input id=email onblur="log('blur')" onchange="log('change')"> <input id=city>
+<script>function log(x) { document.title += ' ' + x }</script>"#,
+    );
+    h.json("navigate", json!({ "url": url })).await;
+    h.ok("press", json!({ "selector": "#save", "key": "Enter" })).await;
+    // A key the page cancels activates nothing.
+    h.ok("press", json!({ "selector": "#held", "key": "Enter" })).await;
+    h.ok("press", json!({ "selector": "#agree", "key": "Space" })).await;
+    h.ok("type", json!({ "selector": "#email", "text": "nope" })).await;
+    h.ok("click", json!({ "selector": "#city" })).await;
+    assert_eq!(h.eval("document.title").await, "log: save agree change blur");
+    h.finish().await;
 }

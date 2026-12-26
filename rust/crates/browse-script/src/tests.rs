@@ -69,7 +69,8 @@ impl Tool for Fake {
             "echo" => ToolOutput::text(args.to_string()),
             "fail" => ToolOutput::error(args["message"].as_str().unwrap_or("failed").to_string()),
             "picture" => ToolOutput { content: vec![Content::Image { data: "iVBORw0KGgo=".into(), mime_type: "image/png".into() }], is_error: false, structured_content: None },
-            // Without a tab, navigate opens tab 7.
+            // Without a tab, navigate opens tab 7. A url with "hang" times out: still pending, no status, the tab on about:blank.
+            "navigate" if args["url"].as_str().is_some_and(|u| u.contains("hang")) => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": "about:blank", "title": "", "navigated": false, "pending": true, "warning": "did not finish" }).to_string()),
             "navigate" => ToolOutput::text(json!({ "tab": args.get("tab").cloned().unwrap_or(json!(7)), "url": args["url"], "title": "T", "status": 200, "navigated": true }).to_string()),
             // Echo the upload args so a test can see what setInputFiles hands the tool.
             "upload" | "pdf" | "click" => ToolOutput::text(args.to_string()),
@@ -138,6 +139,17 @@ async fn values_and_logs() {
 }
 
 #[tokio::test]
+async fn typed_arrays_come_back_whole() {
+    // #800: a typed array was cut to its first 1000 elements without a word.
+    let bytes: Vec<u64> = serde_json::from_str(&ok("return new Uint8Array(1500).fill(7)").await).unwrap();
+    assert_eq!((bytes.len(), bytes[1499]), (1500, 7));
+    assert_eq!(ok("return new BigInt64Array([1n, 2n])").await, r#"["1","2"]"#);
+    assert_eq!(ok("return new DataView(new Uint8Array([1, 2, 3]).buffer, 1)").await, "[2,3]");
+    let huge = ok("return new Uint8Array(200000)").await;
+    assert!(huge.contains("more than the 100000"), "{}", &huge[huge.len().saturating_sub(400)..]);
+}
+
+#[tokio::test]
 async fn tools_and_errors() {
     assert_eq!(ok("const r = await browse.echo({ a: 1, skip: undefined }); return r").await, r#"{"a":1}"#);
     let caught = ok("try { await browse.fail({ message: 'Nope: timed out after 5 ms' }) } catch (e) { return e.name + ' ' + e.message }").await;
@@ -186,6 +198,9 @@ async fn navigation_and_images() {
     assert!(text.contains(r#""status":200"#) && text.contains(r#""shot":{"type":"image","mimeType":"image/png""#), "{text}");
     assert!(text.contains("1 navigation"), "{text}");
     assert_eq!(output.content.len(), 2);
+    // A goto that timed out before the server answered has no status and isn't ok.
+    let pending = ok("const r = await page.goto('http://127.0.0.1:8001/hang', { timeout: 1000 }); return { status: r.status(), ok: r.ok() }").await;
+    assert!(pending.contains(r#"{"status":null,"ok":false}"#), "{pending}");
     // Images not returned aren't attached.
     let (_, output) = run_in(&context(), json!({ "code": "await browse.picture(); return 1" })).await;
     assert_eq!(output.content.len(), 1);
@@ -859,4 +874,23 @@ async fn a_target_error_keeps_the_page_outline_whole_and_last() {
     assert!(text.ends_with("[ref=e59]"), "{text}");
     let (head, _) = text.split_once("The page now").unwrap();
     assert!(head.contains("execute.js:"), "{text}");
+}
+
+#[tokio::test]
+async fn regex_quotes_and_double_angles_are_escaped_in_selectors() {
+    // An unescaped quote opened a string for the selector parser and swallowed the chained ` >> nth=0`.
+    let code = r##"
+      return [
+        String(page.getByRole("button", { name: /don't show/i }).first()),
+        String(page.getByText(/a"b`c''d/).first()),
+        String(page.locator("button").filter({ hasText: /x\'y>>z/ })),
+        String(page.getByText(/don't/u)),
+      ].join("\n")
+    "##;
+    let (text, output) = run_in(&context(), json!({ "code": code, "tab": 7 })).await;
+    assert!(!output.is_error, "{text}");
+    assert!(text.contains(r#"locator(internal:role=button[name=/don\'t show/i] >> nth=0)"#), "{text}");
+    assert!(text.contains(r#"locator(internal:text=/a\"b\`c\'\'d/ >> nth=0)"#), "{text}");
+    assert!(text.contains(r#"locator(button >> internal:has-text=/x\'y\>\>z/)"#), "{text}");
+    assert!(text.contains(r#"locator(internal:text=/don't/u)"#), "{text}");
 }

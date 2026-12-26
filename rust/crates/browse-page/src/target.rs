@@ -261,7 +261,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
     let mut first_miss: Option<Instant> = None;
     let mut hidden;
     loop {
-        page.ensure_no_dialog()?;
+        page.ensure_no_dialog().await?;
         let result = page
             .call_element_result(&frame, "refResolve", vec![v(&normalized), v(&role), v(&name), v(&target.selector)], injected)
             .await?;
@@ -324,7 +324,7 @@ async fn resolve_aria_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, se
     let frame = page.frame_by_seq(seq).ok_or_else(|| detached_frame(format!("Aria ref {id} was captured in an iframe that is gone; call snapshot again")))?;
     let deadline = Instant::now() + options.timeout.min(if options.act { STALE_GRACE } else { options.timeout });
     loop {
-        page.ensure_no_dialog()?;
+        page.ensure_no_dialog().await?;
         match page.call_element_result(&frame, "ariaRef", vec![v(playwright_ref)], true).await? {
             ElementOr::Element(element) => return Ok(element),
             ElementOr::Status(_) => {}
@@ -375,9 +375,48 @@ pub async fn selector_frame(page: &Arc<TabPage>, selector: &str, timeout: Durati
     Ok((frame, parts.last().cloned().unwrap_or_default()))
 }
 
+/// Like [`selector_frame`], but looks once without waiting: `None` when an iframe on the way isn't on the page (or its
+/// document isn't attached), so reads like `count()` or `isVisible()` can answer "nothing matches" at once.
+pub async fn selector_frame_now(page: &Arc<TabPage>, selector: &str) -> Result<Option<(String, String)>> {
+    let parts = frame_parts(selector);
+    let mut frame = page.main_frame();
+    for part in &parts[..parts.len() - 1] {
+        let part = normalize_selector(if part.is_empty() { "iframe" } else { part });
+        page.ensure_no_dialog().await?;
+        let element = match page.call_element_result(&frame, "query", vec![v(&part), v(true)], true).await {
+            Ok(ElementOr::Element(element)) => element,
+            Ok(ElementOr::Status(status)) => match selector_error(selector, &status) {
+                Some(error) => return Err(error),
+                None => return Ok(None),
+            },
+            Err(error) => {
+                let message = error.to_string();
+                if is_selector_error(&message) {
+                    bail!("Invalid selector {selector:?}: {message}");
+                }
+                if crate::page::is_stale(&error) || message.contains("navigated or re-rendered") || message.contains("navigated away or was removed") {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+        };
+        frame = match page.content_frame(&element, Duration::from_millis(200)).await {
+            Ok(frame) => frame,
+            Err(error) => {
+                let text = error.to_string();
+                if text.contains("not attached yet") || text.contains("document is not available") {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+        };
+    }
+    Ok(Some((frame, parts.last().cloned().unwrap_or_default())))
+}
+
 async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, deadline: Instant, timeout: Duration, tab_state: Option<&PageTab>) -> Result<Element> {
     loop {
-        page.ensure_no_dialog()?;
+        page.ensure_no_dialog().await?;
         match page.call_element_result(frame, "query", vec![v(part), v(true)], true).await {
             Ok(ElementOr::Element(element)) => return Ok(element),
             Ok(ElementOr::Status(status)) => {

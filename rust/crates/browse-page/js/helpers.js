@@ -67,6 +67,33 @@
   const nextTask = () => typeof MessageChannel === "function"
     ? new Promise((resolve) => { const ch = new MessageChannel(); ch.port1.onmessage = () => resolve(); ch.port2.postMessage(null) })
     : Promise.resolve()
+  // The rendered text of every open shadow root under `root`, nested ones included. innerText doesn't cross into
+  // shadow roots, and gives an unrendered element's textContent, so hidden parts and display:contents wrappers are
+  // checked here.
+  const shadowText = (root, parts = []) => {
+    const addNodes = (nodes) => {
+      for (const node of nodes) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          const range = document.createRange()
+          range.selectNodeContents(node)
+          if (range.getClientRects().length) parts.push(node.data)
+        } else if (node.nodeType === Node.ELEMENT_NODE) {
+          // A slot shows its light-DOM nodes (already in the body's text) or else its fallback content.
+          if (node.localName === "slot" && node.assignedNodes().length) continue
+          if (getComputedStyle(node).display === "contents") addNodes(node.childNodes)
+          else if (node.checkVisibility?.() !== false) parts.push(node.innerText ?? "")
+        }
+      }
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+    for (let element = walker.nextNode(); element; element = walker.nextNode()) {
+      const shadow = element.shadowRoot
+      if (!shadow) continue
+      addNodes(shadow.childNodes)
+      shadowText(shadow, parts)
+    }
+    return parts
+  }
   // The text a selector value asks for: a quoted string, /regex/flags (its literal characters), or bare text.
   const selectorText = (value) => {
     const raw = value.trim()
@@ -165,6 +192,39 @@
       cur = parent
     }
     return true
+  }
+  // The part of box (viewport coordinates) left after clipping to the element's scrolling and overflow-clipping
+  // ancestors' padding boxes, or null when they clip all of it. A tall editor inside a short scroll box shows only
+  // the part inside the box, so the click point has to come from there.
+  const clipToScrollers = (element, box) => {
+    let { left, top, right, bottom } = box
+    const rootClipsBody = getComputedStyle(document.documentElement).overflowY !== "visible"
+    let cur = element
+    while (cur) {
+      if (getComputedStyle(cur).position === "fixed") break
+      const root = cur.getRootNode?.()
+      const parent = cur.parentElement || (root && root.nodeType === 11 ? root.host : null)
+      if (!parent || parent === document.documentElement) break
+      if (parent !== document.body || rootClipsBody) {
+        const style = getComputedStyle(parent)
+        const clipX = CLIP_OVERFLOW.test(style.overflowX) || CLIP_OVERFLOW.test(style.overflow)
+        const clipY = CLIP_OVERFLOW.test(style.overflowY) || CLIP_OVERFLOW.test(style.overflow)
+        if (clipX || clipY) {
+          const cr = parent.getBoundingClientRect()
+          if (clipX) {
+            left = Math.max(left, cr.left + parent.clientLeft)
+            right = Math.min(right, cr.left + parent.clientLeft + parent.clientWidth)
+          }
+          if (clipY) {
+            top = Math.max(top, cr.top + parent.clientTop)
+            bottom = Math.min(bottom, cr.top + parent.clientTop + parent.clientHeight)
+          }
+          if (right - left < 1 || bottom - top < 1) return null
+        }
+      }
+      cur = parent
+    }
+    return { left, top, right, bottom }
   }
   const rectOf = (element) => {
     const r = element.getBoundingClientRect()
@@ -675,6 +735,11 @@
       }
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
     },
+    // The least scrolling that brings the element into view, so what is on screen with it mostly stays (drag brings its
+    // source back this way after scrolling to the target).
+    scrollIntoViewNearest(element) {
+      element.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" })
+    },
     // A point inside the element in this frame's viewport coordinates, or null when it has no box in the viewport.
     clickPoint(element, position) {
       const rects = Array.from(element.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0)
@@ -684,14 +749,22 @@
         const box = element.getBoundingClientRect()
         return { x: box.left + position.x, y: box.top + position.y, inViewport: true, viewport }
       }
+      // Prefer a box that shows inside its scroll containers; one that only shows in the viewport (an absolutely
+      // positioned popup escaping an overflow parent, say) is the fallback.
+      let fallback = null
       for (const rect of rects) {
-        const left = Math.max(rect.left, 0)
-        const top = Math.max(rect.top, 0)
-        const right = Math.min(rect.right, viewport.width)
-        const bottom = Math.min(rect.bottom, viewport.height)
-        if (right - left >= 1 && bottom - top >= 1) {
+        const inView = { left: Math.max(rect.left, 0), top: Math.max(rect.top, 0), right: Math.min(rect.right, viewport.width), bottom: Math.min(rect.bottom, viewport.height) }
+        if (inView.right - inView.left < 1 || inView.bottom - inView.top < 1) continue
+        fallback = fallback || inView
+        const shown = clipToScrollers(element, inView)
+        if (shown) {
+          const { left, top, right, bottom } = shown
           return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, inViewport: true, viewport }
         }
+      }
+      if (fallback) {
+        const { left, top, right, bottom } = fallback
+        return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, inViewport: true, viewport }
       }
       const rect = rects[0]
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, width: rect.width, height: rect.height, inViewport: false, viewport }
@@ -886,9 +959,10 @@
 
     // Scrolling.
     scrollState(element) {
-      if (element) return { x: element.scrollLeft, y: element.scrollTop, width: element.scrollWidth, height: element.scrollHeight, clientWidth: element.clientWidth, clientHeight: element.clientHeight }
+      const hidden = document.visibilityState === "hidden"
+      if (element) return { x: element.scrollLeft, y: element.scrollTop, width: element.scrollWidth, height: element.scrollHeight, clientWidth: element.clientWidth, clientHeight: element.clientHeight, hidden }
       const root = document.scrollingElement || document.documentElement
-      return { x: scrollX, y: scrollY, width: root.scrollWidth, height: root.scrollHeight, clientWidth: root.clientWidth, clientHeight: root.clientHeight }
+      return { x: scrollX, y: scrollY, width: root.scrollWidth, height: root.scrollHeight, clientWidth: root.clientWidth, clientHeight: root.clientHeight, hidden }
     },
     // Scroll positions of the element, every ancestor (through shadow hosts) and the page, so a wheel over the
     // element counts as moved whichever of them it scrolled.
@@ -965,11 +1039,12 @@
       }
       return info
     },
-    // Like Playwright's text=: whitespace-normalized, case-insensitive substring unless exact.
+    // Like Playwright's text=: whitespace-normalized, case-insensitive substring unless exact. The body's innerText
+    // leaves out open shadow roots (text= looks inside them), so their rendered text is added.
     hasText(text, exact) {
       const body = document.body
       if (!body) return false
-      const content = body.innerText || ""
+      const content = [body.innerText || "", ...shadowText(document)].join("\n")
       if (exact) return content.includes(text)
       const normalize = (value) => value.replace(/\s+/g, " ").trim().toLowerCase()
       return normalize(content).includes(normalize(text))

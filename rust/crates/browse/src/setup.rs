@@ -71,12 +71,7 @@ fn owned(server: &Value, entry: &Path) -> bool {
     let line: Vec<String> = command.iter().map(|part| part.as_str().unwrap_or_default().to_owned()).collect();
     let Some(flags) = crate::agents::mcp_flags(&line) else { return false };
     let program = &line[..line.len() - flags.len() - 1];
-    if !(1..=2).contains(&program.len()) {
-        return false;
-    }
-    let target = program[program.len() - 1].as_str();
-    let name = Path::new(target).file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    Path::new(target) == entry || ["browse", "browse.exe", "browse.cmd", "cli.mjs", "opencode-browser.mjs"].contains(&name)
+    program.len() <= 2 && crate::agents::browse_program(program, |part| Path::new(part) == entry)
 }
 
 /// Removes the browse server (and the legacy opencode-browser one) an install wrote from an OpenCode config.
@@ -514,7 +509,11 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
                     .filter(Value::is_object)
                     .context("the relay's status tool didn't answer JSON")?
             }
-            _ => json!({ "relay": { "running": false, "endpoint": relay_api::endpoint() } }),
+            // Another program on a pinned port: no relay can start there, so say why, as the tools do.
+            probe => match relay::blocked(&probe) {
+                Some(error) => json!({ "relay": { "running": false, "endpoint": relay_api::endpoint(), "error": error } }),
+                None => json!({ "relay": { "running": false, "endpoint": relay_api::endpoint() } }),
+            },
         };
         status["setup"] = json!({
             "installed": entry.is_some(),
@@ -608,7 +607,10 @@ pub fn status(args: &[String]) -> anyhow::Result<i32> {
             }
         }
         None => {
-            println!("Relay:     not running at {} (it starts when an agent uses browse)", relay_api::endpoint());
+            match relay::blocked(&relay::probe()) {
+                Some(error) => println!("Relay:     can't start at {}: {error}", relay_api::endpoint()),
+                None => println!("Relay:     not running at {} (it starts when an agent uses browse)", relay_api::endpoint()),
+            }
             if let Some(preferred) = browse_relay::config::read_preferred_browser(&relay_api::paths()) {
                 println!("Preferred: {preferred} (offline)");
             }
@@ -635,6 +637,16 @@ mod tests {
     fn a_direct_browser_shows_its_protocol_endpoint_and_tabs() {
         let browser = json!({ "id": "firefox", "name": "Firefox", "driver": "webdriver-bidi", "protocol": "webdriver-bidi", "endpoint": "ws://127.0.0.1:59834/session", "version": "160.0.1", "tabs": 2, "connected": true });
         assert_eq!(direct_line(&browser), "✓ Firefox 160 (firefox) · webdriver-bidi · 127.0.0.1:59834 · 2 tabs");
+    }
+
+    #[test]
+    fn an_opencode_entry_that_only_mentions_browse_is_not_owned() {
+        let entry = Path::new("/home/me/.local/bin/browse");
+        assert!(owned(&json!({ "command": ["/home/me/.local/bin/browse", "mcp"] }), entry));
+        assert!(owned(&json!({ "command": ["/usr/bin/node", "/x/@opencode/browse/dist/cli.mjs", "mcp", "--tools", "plain"] }), entry));
+        assert!(!owned(&json!({ "command": ["ssh", "browse", "mcp"] }), entry), "a host named browse");
+        assert!(!owned(&json!({ "command": ["env", "/opt/browse", "mcp"] }), entry));
+        assert!(!owned(&json!({ "command": ["ssh", "studio", "browse", "mcp"] }), entry));
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -704,6 +716,21 @@ mod tests {
         let config = jsonc::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(config["mcp"]["servers"]["browse"]["command"], json!(["/usr/bin/browse", "mcp", "--tools", "execute"]));
         assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::UpToDate));
+        assert!(remove_opencode(&file).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn another_tools_cli_mjs_named_browse_is_left_alone() {
+        let dir = scratch("foreign-cli");
+        let file = dir.join("opencode.json");
+        let original = r#"{"mcp":{"servers":{"browse":{"type":"local","command":["node","/opt/inventory/cli.mjs","mcp"]}}}}"#;
+        std::fs::write(&file, original).unwrap();
+        assert!(!remove_opencode(&file).unwrap());
+        assert!(matches!(configure_opencode(&file, Path::new("/usr/bin/browse"), None).unwrap(), McpEdit::Conflict));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let legacy = r#"{"mcp":{"servers":{"browse":{"type":"local","command":["node","/n/@opencode/browse/dist/cli.mjs","mcp"]}}}}"#;
+        std::fs::write(&file, legacy).unwrap();
         assert!(remove_opencode(&file).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }

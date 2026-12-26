@@ -2,8 +2,6 @@
 //! exactly one element, so locators that read several run a function over all matches in browse's isolated world,
 //! with the same Playwright selector engine and frame entering the page tools use.
 
-use std::time::Duration;
-
 use anyhow::Result;
 use browse_core::{Arg, ToolContext};
 use serde_json::Value;
@@ -32,25 +30,51 @@ const SERIALIZE: &str = r##"(value) => {
   return walk(value, 0)
 }"##;
 
-/// `{ selector, function, arg, tab?, timeout? }`: calls `function(elements, arg, { visible })` and returns its JSON.
+/// `{ selector, function, arg, tab? }`: calls `function(elements, arg, { visible })` and returns its JSON. Like
+/// Playwright's reads it doesn't wait: an iframe on the way that isn't on the page means no elements, not an error.
 pub async fn run(ctx: &ToolContext, payload: &Value) -> Result<Value> {
     let selector = payload["selector"].as_str().unwrap_or_default();
     let function = payload["function"].as_str().unwrap_or("(els) => els.length");
     let arg = payload.get("arg").cloned().unwrap_or(Value::Null);
-    let timeout = Duration::from_millis(payload["timeout"].as_u64().unwrap_or(5_000));
     let tab = crate::host::tab_argument(ctx, payload)?;
     let page = browse_page::state::tab(ctx, tab).await?.page(ctx).await?;
-    let (frame, rest) = browse_page::target::selector_frame(&page, selector, timeout).await?;
+    let (frame, rest, found) = match browse_page::target::selector_frame_now(&page, selector).await? {
+        Some((frame, rest)) => (frame, rest, true),
+        None => (page.main_frame(), String::new(), false),
+    };
     let rest = browse_page::target::normalize_selector(if rest.trim().is_empty() { ":root" } else { rest.trim() });
     let declaration = format!(
-        "async function (selector, argJson) {{\nconst elements = this.queryAll(selector);\nconst inj = this.inj;\nconst helpers = {{ visible: (el) => inj.elementState(el, 'visible').matches }};\nconst value = await ({function})(elements, JSON.parse(argJson), helpers);\nreturn ({SERIALIZE})(value) ?? null;\n}}"
+        "async function (selector, argJson, found) {{\nconst elements = found ? this.queryAll(selector) : [];\nconst inj = this.inj;\nconst helpers = {{ visible: (el) => inj.elementState(el, 'visible').matches }};\nconst value = await ({function})(elements, JSON.parse(argJson), helpers);\nreturn ({SERIALIZE})(value) ?? null;\n}}"
     );
     page.call_helpers_fn(
         &frame,
         &declaration,
-        &[Arg::Json(Value::String(rest)), Arg::Json(Value::String(arg.to_string()))],
+        &[Arg::Json(Value::String(rest)), Arg::Json(Value::String(arg.to_string())), Arg::Json(Value::Bool(found))],
         true,
         true,
     )
     .await
+}
+
+/// `{ ref | selector, tab, timeout? }`: `locator.boundingBox()`, the element's box in main-frame viewport CSS pixels
+/// (through any iframes, as Playwright gives it, so it can go straight to `page.mouse`), or null when it has no size.
+pub async fn bounding_box(ctx: &ToolContext, payload: &Value) -> Result<Value> {
+    let Some(spec) = browse_page::target::Spec::from_args(payload) else { anyhow::bail!("boundingBox needs a locator") };
+    let timeout = std::time::Duration::from_millis(payload["timeout"].as_u64().unwrap_or(5_000));
+    let tab = crate::host::tab_argument(ctx, payload)?;
+    let tab_state = browse_page::state::tab(ctx, tab).await?;
+    let page = tab_state.page(ctx).await?;
+    page.ensure_no_dialog().await?;
+    let options = browse_page::target::ResolveOptions { timeout, act: false };
+    let found = browse_page::target::resolve(&page, &tab_state, &spec, options).await;
+    let rect = match found {
+        Ok(found) => page.element_box(&found.element).await,
+        Err(error) => Err(error),
+    };
+    page.release().await;
+    let (x, y, width, height) = rect?;
+    if width <= 0.0 && height <= 0.0 {
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::json!({ "x": x, "y": y, "width": width, "height": height }))
 }
