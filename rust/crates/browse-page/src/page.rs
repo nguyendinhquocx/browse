@@ -38,6 +38,18 @@ impl std::fmt::Display for StaleContext {
 
 impl std::error::Error for StaleContext {}
 
+/// Marker error indicating a frame or iframe document is unavailable (removed, navigated away, or still loading).
+#[derive(Debug)]
+pub(crate) struct FrameUnavailable(pub &'static str);
+
+impl std::fmt::Display for FrameUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FrameUnavailable {}
+
 #[derive(Debug, Clone)]
 pub struct FrameInfo {
     pub id: String,
@@ -65,6 +77,14 @@ struct WorldCache {
 pub struct Element {
     pub frame: String,
     pub handle: RemoteRef,
+}
+
+/// A frame-local point mapped into main-frame viewport CSS coordinates, alongside its frame's `(0, 0)` origin and the
+/// enclosing iframe elements walked in the same pass.
+pub(crate) struct PageOffset {
+    pub point: crate::human::Point,
+    pub origin: crate::human::Point,
+    pub chain: Vec<(Element, crate::human::Point)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,24 +147,50 @@ struct Shared {
     dialog_open: watch::Sender<bool>,
 }
 
+struct PumpGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for PumpGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Transient remote-object handles owned by one per-call `TabPage` view, so one tool call's `release()` cannot free
+/// handles a concurrent call on the same tab is still using. Handles still held when the view drops (cancellation,
+/// early error, or a dialog/pending navigation deferring `release()`) move to `Shared` for the next `release()`.
+struct TransientScope {
+    shared: Arc<Shared>,
+    handles: Mutex<Vec<RemoteRef>>,
+}
+
+impl Drop for TransientScope {
+    fn drop(&mut self) {
+        let handles = std::mem::take(self.handles.get_mut().unwrap_or_else(|e| e.into_inner()));
+        if !handles.is_empty()
+            && let Ok(mut state) = self.shared.state.lock()
+            && !state.closed
+        {
+            state.transient.extend(handles);
+        }
+    }
+}
+
 pub struct TabPage {
     shared: Arc<Shared>,
-    world_lock: tokio::sync::Mutex<()>,
+    /// Driver used for caller-driven calls (scoped on `with_eviction` views; `shared.driver` stays unscoped for the
+    /// background event pump and handle releases).
+    driver: Arc<dyn TabDriver>,
+    world_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes input on the tab and holds the pointer's human-input state.
-    pub input: tokio::sync::Mutex<crate::human::InputState>,
+    pub input: Arc<tokio::sync::Mutex<crate::human::InputState>>,
     /// Serializes uploads that click a file chooser, so they don't fight over interception.
     pub file_chooser: Arc<tokio::sync::Mutex<()>>,
     /// The main document a snapshot last settled on (settle.rs): later snapshots of it don't wait again.
-    pub(crate) settled: Mutex<Option<u64>>,
+    pub(crate) settled: Arc<Mutex<Option<u64>>>,
     /// The main document generation that already attempted the one-shot extended hidden-shell wake.
-    pub(crate) hidden_wake_attempted: Mutex<Option<u64>>,
-    pump: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for TabPage {
-    fn drop(&mut self) {
-        self.pump.abort();
-    }
+    pub(crate) hidden_wake_attempted: Arc<Mutex<Option<u64>>>,
+    transient: Arc<TransientScope>,
+    pump: Arc<PumpGuard>,
 }
 
 /// Told when a call to a tab whose driver can't see native dialogs (the Firefox WebExtension) timed out.
@@ -178,22 +224,39 @@ pub async fn overall_timeout(ctx: &ToolContext, tab: Option<&Value>, name: &str,
 pub fn driver_error(error: DriverError) -> anyhow::Error {
     match error {
         DriverError::Stale => anyhow::Error::new(StaleContext),
-        DriverError::Closed(reason) => anyhow!(
-            "The tab closed, or browse lost its connection to it, while the command ran ({reason}); check the tab list and try again"
-        ),
-        other => anyhow!(other),
+        DriverError::Closed(reason) => {
+            let message = format!(
+                "The tab closed, or browse lost its connection to it, while the command ran ({reason}); check the tab list and try again"
+            );
+            anyhow::Error::new(DriverError::Closed(reason)).context(message)
+        }
+        other => anyhow::Error::new(other),
     }
 }
 
 pub fn is_stale(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<StaleContext>().is_some()
-        || error
-            .downcast_ref::<DriverError>()
-            .is_some_and(|e| matches!(e, DriverError::Stale))
+    error.chain().any(|e| {
+        e.downcast_ref::<StaleContext>().is_some()
+            || matches!(e.downcast_ref::<DriverError>(), Some(DriverError::Stale))
+    })
+}
+
+pub(crate) fn is_reattached_interrupt(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.downcast_ref::<DriverError>().is_some_and(DriverError::is_reattached_interrupt))
 }
 
 impl TabPage {
     pub async fn attach(tab: TabId, driver: Arc<dyn TabDriver>) -> Result<Arc<TabPage>> {
+        Self::attach_with_eviction(tab, driver, None).await
+    }
+
+    /// Attaches a plain (unscoped) `TabPage`, using `eviction` only for the initial `frames()` probe so callers can
+    /// safely cache the returned `TabPage` without retaining eviction authorization.
+    pub async fn attach_with_eviction(
+        tab: TabId,
+        driver: Arc<dyn TabDriver>,
+        eviction: Option<&browse_core::EvictionBudget>,
+    ) -> Result<Arc<TabPage>> {
         let events = driver.events();
         let (changed, _) = watch::channel(0u64);
         let (dialog_open, _) = watch::channel(false);
@@ -207,16 +270,57 @@ impl TabPage {
         let pump = tokio::spawn(pump(shared.clone(), events));
         let page = Arc::new(TabPage {
             shared: shared.clone(),
-            world_lock: tokio::sync::Mutex::new(()),
-            input: tokio::sync::Mutex::new(crate::human::InputState::default()),
+            driver: driver.clone(),
+            world_lock: Arc::new(tokio::sync::Mutex::new(())),
+            input: Arc::new(tokio::sync::Mutex::new(crate::human::InputState::default())),
             file_chooser: Arc::new(tokio::sync::Mutex::new(())),
-            settled: Mutex::new(None),
-            hidden_wake_attempted: Mutex::new(None),
-            pump,
+            settled: Arc::new(Mutex::new(None)),
+            hidden_wake_attempted: Arc::new(Mutex::new(None)),
+            transient: Arc::new(TransientScope { shared: shared.clone(), handles: Mutex::new(Vec::new()) }),
+            pump: Arc::new(PumpGuard(pump)),
         });
-        let frames = driver.frames().await.map_err(driver_error)?;
+        let probe = match eviction {
+            Some(budget) => browse_core::scoped_driver(&driver, budget.clone()),
+            None => driver,
+        };
+        let frames = probe.frames().await.map_err(driver_error)?;
         shared.sync_frames(&frames);
         Ok(page)
+    }
+
+    /// Returns a per-call view of this `TabPage` with its own transient-handle scope, sharing locks, state, driver,
+    /// and the event pump with `self` (dropping the view never aborts the pump).
+    pub(crate) fn scoped(self: &Arc<Self>) -> Arc<TabPage> {
+        Arc::new(TabPage {
+            shared: self.shared.clone(),
+            driver: self.driver.clone(),
+            world_lock: self.world_lock.clone(),
+            input: self.input.clone(),
+            file_chooser: self.file_chooser.clone(),
+            settled: self.settled.clone(),
+            hidden_wake_attempted: self.hidden_wake_attempted.clone(),
+            transient: Arc::new(TransientScope { shared: self.shared.clone(), handles: Mutex::new(Vec::new()) }),
+            pump: self.pump.clone(),
+        })
+    }
+
+    /// Returns a view of this `TabPage` whose caller-driven calls carry `budget`, sharing locks, state, the caller's
+    /// transient-handle scope, and the event pump with `self` (dropping the view never aborts the pump).
+    pub fn with_eviction(self: &Arc<Self>, budget: browse_core::EvictionBudget) -> Arc<TabPage> {
+        let Some(driver) = self.shared.driver.with_eviction(budget) else {
+            return self.clone();
+        };
+        Arc::new(TabPage {
+            shared: self.shared.clone(),
+            driver,
+            world_lock: self.world_lock.clone(),
+            input: self.input.clone(),
+            file_chooser: self.file_chooser.clone(),
+            settled: self.settled.clone(),
+            hidden_wake_attempted: self.hidden_wake_attempted.clone(),
+            transient: self.transient.clone(),
+            pump: self.pump.clone(),
+        })
     }
 
     pub fn tab(&self) -> TabId {
@@ -224,11 +328,11 @@ impl TabPage {
     }
 
     pub fn driver(&self) -> &Arc<dyn TabDriver> {
-        &self.shared.driver
+        &self.driver
     }
 
     pub fn alive(&self) -> bool {
-        !self.pump.is_finished() && !self.shared.state.lock().unwrap().closed
+        !self.pump.0.is_finished() && !self.shared.state.lock().unwrap().closed
     }
 
     /// Changes each time another extension's popup took the debugger and browse attached again.
@@ -243,7 +347,7 @@ impl TabPage {
     /// Reads the driver's frames again, for when a frame the page knew went stale (the debugger was attached again,
     /// or events were missed).
     pub async fn refresh_frames(&self) -> Result<()> {
-        let frames = self.shared.driver.frames().await.map_err(driver_error)?;
+        let frames = self.driver.frames().await.map_err(driver_error)?;
         self.shared.sync_frames(&frames);
         Ok(())
     }
@@ -405,7 +509,7 @@ impl TabPage {
             ),
             None => bail!("No dialog is open on this tab."),
         };
-        match self.shared.driver.answer_dialog(accept, prompt_text).await {
+        match self.driver.answer_dialog(accept, prompt_text).await {
             Ok(()) => {}
             Err(DriverError::NoDialog) => {
                 self.shared.vanished(seq);
@@ -470,7 +574,7 @@ impl TabPage {
     }
 
     pub fn track_transient(&self, handle: RemoteRef) {
-        self.shared.state.lock().unwrap().transient.push(handle);
+        self.transient.handles.lock().unwrap().push(handle);
     }
 
     // Isolated worlds and helpers.
@@ -485,12 +589,12 @@ impl TabPage {
         }
         let info = self
             .frame(frame)
-            .ok_or_else(|| anyhow!("The frame is gone (it navigated away or was removed)."))?;
+            .ok_or_else(|| anyhow::Error::new(FrameUnavailable("The frame is gone (it navigated away or was removed).")))?;
         let realm = Realm { frame: FrameId::from(frame), world: World::Isolated };
         let attachment = self.shared.driver.attachment();
         let eval_res = tokio::time::timeout(
             Duration::from_secs(10),
-            self.guard_dialog(self.shared.driver.evaluate(
+            self.guard_dialog(self.driver.evaluate(
                 &realm,
                 scripts::helpers(),
                 CallOptions { returns: Returns::Ref, await_promise: false, user_activation: false },
@@ -559,7 +663,7 @@ impl TabPage {
         }
         let seq = self.frame_seq(frame);
         let result = self
-            .guard_dialog(self.shared.driver.call(
+            .guard_dialog(self.driver.call(
                 &Receiver::Ref(helpers.clone()),
                 &scripts::install_injected(seq),
                 &[],
@@ -604,7 +708,7 @@ impl TabPage {
                 self.helpers(frame).await?
             };
             let result = self
-                .guard_dialog(self.shared.driver.call(
+                .guard_dialog(self.driver.call(
                     &Receiver::Ref(helpers.clone()),
                     declaration,
                     args,
@@ -631,8 +735,36 @@ impl TabPage {
         args: &[DriverArg],
         opts: CallOptions,
     ) -> Result<std::result::Result<Evaluated, Box<JsError>>> {
-        self.guard_dialog(self.shared.driver.call(receiver, declaration, args, opts))
+        self.guard_dialog(self.driver.call(receiver, declaration, args, opts))
             .await
+    }
+
+    pub(crate) async fn call_driver_with_timeout(
+        &self,
+        receiver: &Receiver,
+        declaration: &str,
+        args: &[DriverArg],
+        opts: CallOptions,
+        timeout: Option<Duration>,
+    ) -> Result<std::result::Result<Evaluated, Box<JsError>>> {
+        let entered = tokio::time::Instant::now();
+        self.guard_dialog(async {
+            // `guard_dialog` awaits auto-dialog closure before polling this future; recompute the
+            // remaining budget so grace polling cannot dispatch user code after expiry or with a
+            // stale timeout.
+            let remaining = match timeout {
+                Some(budget) => {
+                    let left = budget.saturating_sub(entered.elapsed());
+                    if left.is_zero() {
+                        return Err(DriverError::Timeout(budget));
+                    }
+                    Some(left)
+                }
+                None => None,
+            };
+            self.driver.call_with_timeout(receiver, declaration, args, opts, remaining).await
+        })
+        .await
     }
 
     pub async fn call(
@@ -656,12 +788,12 @@ impl TabPage {
                 if let Arg::Element(element) = arg
                     && element.handle.document != helpers.document
                 {
-                    bail!("The element's document changed (the frame navigated or re-rendered); resolve it again.");
+                    return Err(anyhow::Error::new(StaleContext).context("The element's document changed (the frame navigated or re-rendered); resolve it again."));
                 }
             }
             let (encoded_args, declaration) = encode_call(method, &args);
             let result = self
-                .guard_dialog(self.shared.driver.call(
+                .guard_dialog(self.driver.call(
                     &Receiver::Ref(helpers.clone()),
                     &declaration,
                     &encoded_args,
@@ -676,7 +808,7 @@ impl TabPage {
                 Err(error) if is_stale(&error) => {
                     self.forget_world(frame, helpers.document);
                     if has_handles || attempt >= 3 {
-                        bail!("The page navigated or re-rendered while browse was reading it; try again.");
+                        return Err(anyhow::Error::new(StaleContext).context("The page navigated or re-rendered while browse was reading it; try again."));
                     }
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
@@ -719,7 +851,7 @@ impl TabPage {
         }
         let (encoded_args, declaration) = encode_call(method, &args);
         let result = self
-            .guard_dialog(self.shared.driver.call(
+            .guard_dialog(self.driver.call(
                 &Receiver::Ref(helpers.clone()),
                 &declaration,
                 &encoded_args,
@@ -768,7 +900,7 @@ impl TabPage {
 
     pub async fn content_frame(&self, element: &Element, timeout: Duration) -> Result<String> {
         let Some(frame_id) = self
-            .guard_dialog(self.shared.driver.content_frame(&element.handle))
+            .guard_dialog(self.driver.content_frame(&element.handle))
             .await?
         else {
             bail!("The element is not an iframe, or its frame is not attached yet.");
@@ -778,14 +910,14 @@ impl TabPage {
             .wait_until(timeout, Duration::from_millis(50), |page| page.frame(&id).is_some())
             .await;
         if !found {
-            bail!("The iframe's document is not available (it may still be loading, or be cross-origin and not attached).");
+            return Err(anyhow::Error::new(FrameUnavailable("The iframe's document is not available (it may still be loading, or be cross-origin and not attached).")));
         }
         Ok(id)
     }
 
     pub async fn frame_owner(&self, frame: &str) -> Result<Element> {
         let handle = self
-            .guard_dialog(self.shared.driver.frame_element(&FrameId::from(frame)))
+            .guard_dialog(self.driver.frame_element(&FrameId::from(frame)))
             .await?;
         self.track_transient(handle.clone());
         Ok(Element {
@@ -796,8 +928,16 @@ impl TabPage {
 
     /// Walks iframe owners between `element.frame` and the main frame, shifting `local` into main-frame viewport CSS
     /// coordinates and returning each enclosing iframe element alongside its shifted coordinate.
-    pub(crate) async fn offset_to_page(&self, element: &Element, mut point: crate::human::Point) -> Result<(crate::human::Point, Vec<(Element, crate::human::Point)>)> {
+    pub(crate) async fn offset_to_page(&self, element: &Element, point: crate::human::Point) -> Result<(crate::human::Point, Vec<(Element, crate::human::Point)>)> {
+        let mapped = self.offset_to_page_with_origin(element, point).await?;
+        Ok((mapped.point, mapped.chain))
+    }
+
+    /// Like [`Self::offset_to_page`], also returning `element.frame`'s `(0, 0)` origin in main-frame viewport CSS
+    /// coordinates from the same ancestor walk.
+    pub(crate) async fn offset_to_page_with_origin(&self, element: &Element, mut point: crate::human::Point) -> Result<PageOffset> {
         let main = self.main_frame();
+        let mut origin = crate::human::Point { x: 0.0, y: 0.0 };
         let mut chain = Vec::new();
         let mut frame = element.frame.clone();
         while frame != main {
@@ -806,15 +946,19 @@ impl TabPage {
             // A transformed iframe (a checkout overlay scaling in) draws its content scaled.
             let scale_x = offset["scaleX"].as_f64().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
             let scale_y = offset["scaleY"].as_f64().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
-            point.x = offset["x"].as_f64().unwrap_or(0.0) + point.x * scale_x;
-            point.y = offset["y"].as_f64().unwrap_or(0.0) + point.y * scale_y;
+            let ox = offset["x"].as_f64().unwrap_or(0.0);
+            let oy = offset["y"].as_f64().unwrap_or(0.0);
+            point.x = ox + point.x * scale_x;
+            point.y = oy + point.y * scale_y;
+            origin.x = ox + origin.x * scale_x;
+            origin.y = oy + origin.y * scale_y;
             frame = owner.frame.clone();
             chain.push((owner, point));
             if chain.len() > 16 {
                 bail!("iframes nested too deeply");
             }
         }
-        Ok((point, chain))
+        Ok(PageOffset { point, origin, chain })
     }
 
     /// Scrolls `element` into view using browse's isolated-world helper.
@@ -855,7 +999,7 @@ impl TabPage {
 
     pub async fn adopt_main_world(&self, element: &Element) -> Result<RemoteRef> {
         let handle = self
-            .guard_dialog(self.shared.driver.adopt(&element.handle, World::Main))
+            .guard_dialog(self.driver.adopt(&element.handle, World::Main))
             .await?;
         self.track_transient(handle.clone());
         Ok(handle)
@@ -869,7 +1013,8 @@ impl TabPage {
         if self.dialog().is_some() || self.pending_navigation().is_some() {
             return;
         }
-        let handles = std::mem::take(&mut self.shared.state.lock().unwrap().transient);
+        let mut handles = std::mem::take(&mut *self.transient.handles.lock().unwrap());
+        handles.extend(std::mem::take(&mut self.shared.state.lock().unwrap().transient));
         if !handles.is_empty() {
             self.shared.driver.release(handles).await;
         }
@@ -886,7 +1031,7 @@ impl TabPage {
 
     pub async fn interrupt(&self, frame_id: Option<&str>) -> bool {
         let frame = frame_id.map(FrameId::from);
-        self.shared.driver.interrupt(frame.as_ref()).await.is_ok()
+        self.driver.interrupt(frame.as_ref()).await.is_ok()
     }
 
     pub fn media_emulation(&self) -> MediaEmulation {
@@ -1087,7 +1232,11 @@ impl Shared {
             PageEvent::Committed { frame, document, navigation, url, name } => {
                 let id = frame.as_str().to_string();
                 let mut state = self.state.lock().unwrap();
-                let is_main = state.main_frame == id || state.main_frame.is_empty();
+                // A prerender activation or main-frame swap detaches the old main frame before committing a new
+                // top-level frame under a different ID; a child frame with a parent must not claim main_frame.
+                let main_gone = !state.main_frame.is_empty() && !state.frames.contains_key(&state.main_frame);
+                let is_top_level = state.frames.get(&id).is_none_or(|f| f.parent.is_none());
+                let is_main = state.main_frame == id || state.main_frame.is_empty() || (main_gone && is_top_level);
                 if is_main {
                     state.main_frame = id.clone();
                 }
@@ -1171,9 +1320,9 @@ impl Shared {
                 drop(state);
                 self.dialog_open.send_replace(true);
                 let auto = match policy {
+                    _ if dialog.kind == DialogKind::BeforeUnload => Some(true),
                     Some(DialogPolicy::Accept) => Some(true),
                     Some(DialogPolicy::Dismiss) => Some(false),
-                    _ if dialog.kind == DialogKind::BeforeUnload => Some(true),
                     _ => None,
                 };
                 self.state.lock().unwrap().answering_auto = auto.is_some();
@@ -1304,6 +1453,9 @@ mod tests {
         async fn call(&self, _: &Receiver, _: &str, _: &[DriverArg], _: CallOptions) -> browse_core::Eval {
             Err(DriverError::Unsupported("call"))
         }
+        async fn call_with_timeout(&self, _: &Receiver, _: &str, _: &[DriverArg], _: CallOptions, timeout: Option<Duration>) -> browse_core::Eval {
+            Ok(Ok(Evaluated::Json(json!(timeout.map(|d| d.as_millis() as u64)))))
+        }
         async fn release(&self, _: Vec<RemoteRef>) {}
         async fn adopt(&self, _: &RemoteRef, _: World) -> browse_core::DriverResult<RemoteRef> {
             Err(DriverError::Unsupported("adopt"))
@@ -1326,8 +1478,8 @@ mod tests {
         async fn insert_text(&self, _: &str) -> browse_core::DriverResult<()> {
             Ok(())
         }
-        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: browse_core::Modifiers) -> browse_core::DriverResult<browse_core::DragOutcome> {
-            Ok(browse_core::DragOutcome::NotDraggable)
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[browse_core::PointerStep], _: browse_core::Modifiers) -> browse_core::DragDelivery {
+            browse_core::DragDelivery::Acked(browse_core::DragOutcome::NotDraggable)
         }
         async fn answer_dialog(&self, accept: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
             if self.gone {
@@ -1392,6 +1544,42 @@ mod tests {
             })
             .collect();
         assert_eq!(closes, vec![(true, true)]);
+    }
+
+    #[tokio::test]
+    async fn beforeunload_is_always_accepted_even_when_auto_is_dismiss() {
+        let cases = [
+            (None, DialogKind::BeforeUnload, true),
+            (Some(DialogPolicy::Accept), DialogKind::BeforeUnload, true),
+            (Some(DialogPolicy::Dismiss), DialogKind::BeforeUnload, true),
+            (Some(DialogPolicy::Dismiss), DialogKind::Alert, false),
+            (Some(DialogPolicy::Dismiss), DialogKind::Confirm, false),
+            (Some(DialogPolicy::Dismiss), DialogKind::Prompt, false),
+        ];
+        for (policy, kind, expected) in cases {
+            let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: false });
+            let page = TabPage::attach(1, tab.clone()).await.unwrap();
+            page.set_dialog_policy(policy, None);
+            let dialog = Dialog { kind, message: "Leave?".into(), default_prompt: String::new(), url: "about:blank".into() };
+            tab.events.send(PageEvent::DialogOpened(dialog)).unwrap();
+            assert!(
+                page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| {
+                    p.events_since(0).iter().any(|e| matches!(e, TabEvent::DialogClosed { .. }))
+                })
+                .await,
+                "the dialog never closed for {policy:?} / {kind:?}"
+            );
+            let closes: Vec<(bool, bool)> = page
+                .events_since(0)
+                .iter()
+                .filter_map(|e| match e {
+                    TabEvent::DialogClosed { accepted, auto } => Some((*accepted, *auto)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(closes, vec![(expected, true)], "unexpected answer for {policy:?} / {kind:?}");
+            assert!(page.dialog().is_none());
+        }
     }
 
     /// Issue #809: a page that redirects by script while it is still loading replaces the navigation being waited
@@ -1540,6 +1728,72 @@ mod tests {
         tab.events.send(PageEvent::DialogClosed { accepted: true }).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         next_dialog_closes(&tab, &page).await;
+    }
+
+    #[tokio::test]
+    async fn a_swapped_main_frame_becomes_main_and_clears_pending_navigation() {
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: false });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        let seq = page.event_seq();
+        let target = "https://example.com/target";
+        tab.events.send(PageEvent::NavigationStarted { frame: FrameId::from("top"), navigation: None, url: target.into() }).unwrap();
+        tab.events.send(PageEvent::FrameDetached(FrameId::from("top"))).unwrap();
+        // A child frame committing while the old main frame is gone must not become main_frame.
+        tab.events.send(PageEvent::FrameAttached(Frame {
+            id: FrameId::from("child"),
+            parent: Some(FrameId::from("next")),
+            url: "https://example.com/child".into(),
+            name: String::new(),
+            document: DocumentId(2),
+        })).unwrap();
+        tab.events.send(PageEvent::Committed {
+            frame: FrameId::from("child"),
+            document: DocumentId(2),
+            navigation: None,
+            url: "https://example.com/child".into(),
+            name: String::new(),
+        }).unwrap();
+        tab.events.send(PageEvent::FrameAttached(Frame {
+            id: FrameId::from("next"),
+            parent: None,
+            url: target.into(),
+            name: String::new(),
+            document: DocumentId(3),
+        })).unwrap();
+        tab.events.send(PageEvent::Committed {
+            frame: FrameId::from("next"),
+            document: DocumentId(3),
+            navigation: None,
+            url: target.into(),
+            name: String::new(),
+        }).unwrap();
+        assert!(page.wait_until(Duration::from_secs(2), Duration::from_millis(10), |p| p.main_frame() == "next").await);
+        assert_eq!(page.main_url(), target);
+        assert_eq!(page.pending_navigation(), None);
+        assert!(page.events_since(seq).iter().any(|e| matches!(e, TabEvent::Navigated { url, same_document: false } if url == target)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_driver_with_timeout_recomputes_budget_after_auto_dialog() {
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false, slow: true });
+        let page = TabPage::attach(1, tab.clone()).await.unwrap();
+        page.set_dialog_policy(Some(DialogPolicy::Accept), None);
+        let receiver = Receiver::Global(Realm { frame: FrameId::from("top"), world: World::Isolated });
+        let opts = CallOptions { returns: Returns::Json, await_promise: true, user_activation: false };
+
+        // Auto-dialog closure takes 50 ms: a 20 ms budget expires before calling the driver.
+        tab.events.send(PageEvent::DialogOpened(dialog("slow-1"))).unwrap();
+        assert!(page.wait_until(Duration::from_secs(1), Duration::from_millis(5), |p| p.dialog().is_some()).await);
+        let err = page.call_driver_with_timeout(&receiver, "() => 1", &[], opts, Some(Duration::from_millis(20))).await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<DriverError>(), Some(DriverError::Timeout(d)) if *d == Duration::from_millis(20)), "{err:?}");
+
+        // A 200 ms budget is shrunk by the 50 ms spent waiting for the auto-dialog to close.
+        tab.events.send(PageEvent::DialogOpened(dialog("slow-2"))).unwrap();
+        assert!(page.wait_until(Duration::from_secs(1), Duration::from_millis(5), |p| p.dialog().is_some()).await);
+        let res = page.call_driver_with_timeout(&receiver, "() => 1", &[], opts, Some(Duration::from_millis(200))).await.unwrap().unwrap();
+        let Evaluated::Json(value) = res else { panic!("expected json, got {res:?}") };
+        let remaining_ms = value.as_u64().expect("expected remaining timeout ms");
+        assert!((1..=150).contains(&remaining_ms), "expected remaining budget, got {remaining_ms} ms");
     }
 
     #[test]

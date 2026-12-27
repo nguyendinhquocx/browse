@@ -27,7 +27,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use crate::browser::RelayBrowser;
 use crate::paths::Paths;
 use crate::port::{self, RelayState};
-use crate::protocol::{EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION, PAIRING_SCHEME};
+use crate::protocol::{CLOSE_PAIRING_FAILED, EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION, PAIRING_SCHEME};
 use crate::relay::{AutoUpdateStatus, InFlight, Relay, RelayConfig};
 use crate::rlog;
 use crate::secrets::secrets_equal;
@@ -125,7 +125,7 @@ impl Relay {
     /// as long as the agent does, and its calls are what actually use the browser.
     pub fn idle(&self, quiet: Duration) -> bool {
         let st = self.st();
-        !st.busy() && st.handoffs.is_empty() && st.last_activity.elapsed() >= quiet
+        !st.busy() && !st.tabs.has_any_handoff() && st.last_activity.elapsed() >= quiet
     }
 }
 
@@ -246,7 +246,7 @@ async fn run(relay: Arc<Relay>, listener: TcpListener) {
             _ = &mut stopped => break,
         }
     }
-    rlog!("relay.shutdown.start", tabs = relay.st().tabs.len());
+    rlog!("relay.shutdown.start", tabs = relay.st().tabs.active_count());
     drop(listener);
     let links: Vec<_> = relay.st().links.clone();
     for link in &links {
@@ -615,7 +615,7 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
             let Some(key) = body["key"].as_str() else { return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": "key is required", "code": "invalid-request" }))) };
             let links: Vec<_> = relay.st().links.iter().filter(|l| l.key == key).cloned().collect();
             for link in &links {
-                link.close(4006, "Pairing revoked: run `pair` and enter the code to pair again");
+                link.close(CLOSE_PAIRING_FAILED, "Pairing revoked: run `pair` and enter the code to pair again");
             }
             let dropped_ffext = crate::ffext::revoke(&relay, key).await;
             json_response(StatusCode::OK, &json!({ "dropped": !links.is_empty() || dropped_ffext }))
@@ -783,13 +783,14 @@ pub async fn call_tool(relay: &Arc<Relay>, request: ToolCallRequest, client_pid:
 /// Rewrites `tab` (and every entry of `tabs`) from a caller-chosen id like `work-mail` to the relay's numeric id, and
 /// says which chosen id `tab` named. A numeric id sent as a string (some MCP clients do that) becomes the number.
 /// Arguments every tool shares pass through here once.
-fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Option<String>, String> {
+async fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Option<String>, String> {
     let Some(map) = arguments.as_object_mut() else { return Ok(None) };
     let mut chosen = None;
     if let Some(value) = map.get_mut("tab").filter(|value| !value.is_null()) {
         match browse_core::tab_argument(value).map_err(|error| format!("{error:#}"))? {
             browse_core::TabArg::Id(tab) => *value = json!(tab),
             browse_core::TabArg::Chosen(name) => {
+                relay.await_chosen_tab(&name).await;
                 let tab = relay.resolve_chosen_tab(&name).map_err(|error| format!("{error:#}"))?;
                 *value = json!(tab);
                 chosen = Some(name);
@@ -801,6 +802,7 @@ fn resolve_tab_arguments(relay: &Arc<Relay>, arguments: &mut Value) -> Result<Op
             match browse_core::tab_argument(value).map_err(|error| format!("{error:#}"))? {
                 browse_core::TabArg::Id(tab) => *value = json!(tab),
                 browse_core::TabArg::Chosen(name) => {
+                    relay.await_chosen_tab(&name).await;
                     let tab = relay.resolve_chosen_tab(&name).map_err(|error| format!("{error:#}"))?;
                     *value = json!(tab);
                 }
@@ -825,39 +827,80 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
         Ok(note) => note,
         Err(message) => return Ok(ToolOutput::error(message)),
     };
-    // `tab` takes a numeric id or a chosen id (`work-mail`); tools below this line see the numeric one.
-    let chosen = match resolve_tab_arguments(relay, &mut arguments) {
-        Ok(chosen) => chosen,
-        Err(message) => return Ok(ToolOutput::error(message)),
-    };
-    // `dialog` never waits or holds the tab: the dialog it answers can be what keeps the running call from finishing.
-    if let Some(chosen) = chosen.as_ref().filter(|_| request.name != "dialog") {
-        let tab = arguments["tab"].as_i64().unwrap_or_default();
-        // A second call on a chosen-id tab gets a clear error instead of interleaving with the one running there.
-        // A capture or recording is background work, not a call, so it doesn't refuse calls by the chosen id.
-        let busy = {
-            let mut st = relay.st();
-            let busy = st.tab_call_busy(tab) || st.chosen_reserved(chosen);
-            if !busy {
-                st.calls.chosen.insert(id, tab);
-            }
-            busy
-        };
-        if busy {
-            return Ok(ToolOutput::error(format!("{chosen} is busy: another call is running in that tab. Wait for it to finish, then try again.")));
-        }
+    enum CallOutcome {
+        Early(ToolOutput),
+        Ran(anyhow::Result<ToolOutput>),
     }
-    let tab = arguments.get("tab").and_then(Value::as_i64);
+    // `handoff` and `demonstrate` wait on the user, not the page: they still respect a call already running in the
+    // tab, then let later calls on the same chosen id proceed (matching numeric-id tabs and MCP ordering).
+    let waits_on_user = matches!(request.name.as_str(), "handoff" | "demonstrate");
+    let initial_tab = arguments.get("tab").and_then(Value::as_i64);
     let name = request.name.clone();
     let started = Instant::now();
-    relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, InFlight { tool: name.clone(), tab, since: started });
+    relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, InFlight { tool: name.clone(), tab: initial_tab, since: started });
     let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+    let task_relay = relay.clone();
+    let task_name = name.clone();
+    // Resolve chosen ids inside the registered task so POST /tools/cancel and client disconnects interrupt any
+    // reconnect wait, while keeping the chosen-id reservation atomic under the state lock afterward.
     let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move {
-        let Ok(()) = start_rx.await else { anyhow::bail!("call cancelled before start") };
-        tool.call(context, arguments).await
+        let Ok(()) = start_rx.await else {
+            return CallOutcome::Ran(Err(anyhow::anyhow!("call cancelled before start")));
+        };
+        // `tab` takes a numeric id or a chosen id (`work-mail`); tools below this line see the numeric one.
+        let chosen = match resolve_tab_arguments(&task_relay, &mut arguments).await {
+            Ok(chosen) => chosen,
+            Err(message) => return CallOutcome::Early(ToolOutput::error(message)),
+        };
+        // `dialog` never waits or holds the tab: the dialog it answers can be what keeps the running call from finishing.
+        if let Some(chosen) = chosen.as_ref().filter(|_| task_name != "dialog") {
+            let tab = arguments["tab"].as_i64().unwrap_or_default();
+            // A second call on a chosen-id tab gets a clear error instead of interleaving with the one running there.
+            // A capture, recording, or call waiting on the user doesn't refuse ordinary calls by the chosen id, while
+            // a second user wait is refused so it cannot replace the active handoff or demonstration.
+            let reserved = {
+                let mut st = task_relay.st();
+                if st.calls.stopped.contains_key(&id) || !st.calls.running.contains_key(&id) {
+                    Err(st.calls.stopped.get(&id).cloned().unwrap_or_else(|| "The call was stopped.".into()))
+                } else if st.tab_chosen_busy(tab)
+                    || st.tabs.chosen_reserved(chosen)
+                    || (waits_on_user && st.tab_user_wait_busy(tab))
+                {
+                    Err(format!("{chosen} is busy: another call is running in that tab. Wait for it to finish, then try again."))
+                } else {
+                    if waits_on_user {
+                        st.calls.user_waits.insert(id, tab);
+                    } else {
+                        st.calls.chosen.insert(id, tab);
+                    }
+                    Ok(())
+                }
+            };
+            if let Err(message) = reserved {
+                return CallOutcome::Early(ToolOutput::error(message));
+            }
+        } else if waits_on_user
+            && let Some(tab) = arguments.get("tab").and_then(Value::as_i64)
+        {
+            // Numeric-id user waits may still replace each other, but record the slot from admission so a concurrent
+            // chosen-id user wait will not clobber one (including during `demonstrate` setup).
+            let mut st = task_relay.st();
+            if st.calls.stopped.contains_key(&id) || !st.calls.running.contains_key(&id) {
+                let message = st.calls.stopped.get(&id).cloned().unwrap_or_else(|| "The call was stopped.".into());
+                return CallOutcome::Early(ToolOutput::error(message));
+            }
+            st.calls.user_waits.insert(id, tab);
+        }
+        let resolved_tab = arguments.get("tab").and_then(Value::as_i64);
+        if resolved_tab != initial_tab
+            && let Some(entry) = task_relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_mut(&id)
+        {
+            entry.tab = resolved_tab;
+        }
+        CallOutcome::Ran(tool.call(context, arguments).await)
     })))));
     let abort = task.abort_handle();
-    relay.call_started(id, abort.clone(), client_pid, key);
+    relay.call_started(id, abort.clone(), client_pid, key, !waits_on_user);
     let _ = start_tx.send(());
 
     /// If Hyper drops this route future (e.g. client TCP disconnect) before the tool completes, abort the spawned tool
@@ -883,12 +926,19 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     call_guard.armed = false;
     let stopped = relay.st().calls.stopped.remove(&id);
     let used = relay.call_finished(id);
-    relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
+    let tab = relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id).and_then(|entry| entry.tab).or(initial_tab);
     let ms = started.elapsed().as_millis() as u64;
     let cancelled = matches!(&outcome, Err(join) if join.is_cancelled());
     let mut output = match outcome {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => ToolOutput::error(format!("{error:#}")),
+        Ok(CallOutcome::Early(output)) => {
+            if let Some(reason) = stopped {
+                rlog!("tool.stopped", tool = name.clone(), tabId = tab, ms = ms, reason = Some(reason.clone()));
+                return Ok(ToolOutput::error(reason));
+            }
+            return Ok(output);
+        }
+        Ok(CallOutcome::Ran(Ok(output))) => output,
+        Ok(CallOutcome::Ran(Err(error))) => ToolOutput::error(format!("{error:#}")),
         Err(_) if cancelled => {
             rlog!("tool.stopped", tool = name.clone(), tabId = tab, ms = ms, reason = stopped.clone());
             ToolOutput::error(stopped.unwrap_or_else(|| "The call was stopped.".into()))
@@ -1000,7 +1050,7 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
         let mut st = relay.st();
         let mut alive = HashMap::new();
         let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| browse_core::sys::process_alive(pid));
-        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
+        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.tabs.handoffs().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
         dead.sort();
         dead.dedup();
         st.calls.clients.retain(|pid| alive(*pid));
@@ -1081,7 +1131,7 @@ async fn housekeeping(relay: Arc<Relay>) {
             let revoked: Vec<_> = relay.st().links.iter().filter(|l| !legacy && !pairings.contains_key(&l.key)).cloned().collect();
             for link in revoked {
                 rlog!("extension.revoked", browser = link.id.clone());
-                link.close(4006, "Pairing revoked: run `pair` and enter the code to pair again");
+                link.close(CLOSE_PAIRING_FAILED, "Pairing revoked: run `pair` and enter the code to pair again");
             }
             crate::ffext::drop_revoked(&relay, &pairings).await;
             let links: Vec<_> = relay.st().links.iter().filter(|l| (l.connected() || l.unresponsive()) && !l.ping_pending()).cloned().collect();
@@ -1089,7 +1139,7 @@ async fn housekeeping(relay: Arc<Relay>) {
                 let relay = relay.clone();
                 tokio::spawn(async move {
                     if link.call("ping", Value::Null, None).await.is_err() && link.unresponsive() {
-                        let tabs: std::collections::HashSet<i64> = relay.st().tabs.values().filter(|t| t.link_key == link.key).map(|t| t.id).collect();
+                        let tabs: std::collections::HashSet<i64> = relay.st().tabs.values().filter(|t| t.link_key() == link.key).map(|t| t.id()).collect();
                         relay.stop_calls_where(crate::protocol::BROWSER_UNRESPONSIVE, |call| call.tabs.iter().any(|tab| tabs.contains(tab)));
                     }
                 });
@@ -1107,7 +1157,7 @@ async fn housekeeping(relay: Arc<Relay>) {
             last_memory = now;
             release_memory_soon();
             if let Some(bytes) = crate::host::resident_bytes().filter(|b| *b >= 256 * 1024 * 1024) {
-                let tabs = relay.st().tabs.len();
+                let tabs = relay.st().tabs.active_count();
                 rlog!("relay.memory", rssMb = bytes / (1024 * 1024), tabs = tabs);
             }
         }

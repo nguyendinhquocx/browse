@@ -82,11 +82,11 @@ impl Relay {
             url: entry.url.clone(),
             title: entry.title.clone(),
             lent: entry.owner == Owner::User,
-            chosen: entry.chosen.clone(),
+            chosen: entry.chosen().map(str::to_string),
             opener: entry.opener,
             last_used: Some(entry.last_used_at.clone()),
             busy: st.tab_busy(tab),
-            handoff: st.handoff_for_tab(tab).map(crate::relay::Handoff::info),
+            handoff: st.tabs.handoff(tab).map(crate::relay::Handoff::info),
             options,
         })
     }
@@ -94,9 +94,22 @@ impl Relay {
     /// Every tab agents can use (the agent-opened ones and the lent ones), by id.
     pub fn tab_infos(&self) -> Vec<TabInfo> {
         let st = self.st();
-        let mut ids: Vec<i64> = st.tabs.values().filter(|t| !t.closing).map(|t| t.id).collect();
+        let mut ids: Vec<i64> = st.tabs.open_values().map(|t| t.id()).collect();
         ids.sort();
         ids.into_iter().filter_map(|tab| self.tab_info(&st, tab)).collect()
+    }
+
+    /// Whether an extension link has finished announcing and restoring its tabs.
+    fn link_settled(link: &Link) -> bool {
+        link.is_ready() && !link.inventory_pending()
+    }
+
+    /// Whether an extension profile is currently mid-reconnect or expected back within the restart/disconnect window.
+    fn extension_key_reconnecting(&self, st: &State, key: &str, paired: bool) -> bool {
+        if let Some(link) = st.links.iter().find(|l| l.key == key) {
+            return !Self::link_settled(link);
+        }
+        paired && (self.age() < COLD_START_WAIT || st.last_disconnected.get(key).is_some_and(|at| at.elapsed() < RECENT_CONNECTION))
     }
 
     /// A tab a call names that isn't attached yet comes back with a reconnecting browser's inventory (after a relay
@@ -111,32 +124,192 @@ impl Relay {
             if st.tabs.contains_key(&tab) {
                 return;
             }
-            let known = st.reconnect_owners.values().any(|k| k.tab == tab) || st.restorable.values().any(|r| r.tab == tab);
+            let known = st.tabs.is_away(tab);
             let recent = self.started.elapsed() < Duration::from_secs(60) || st.last_connected.is_some_and(|at| at.elapsed() < Duration::from_secs(120));
-            st.links.iter().any(|l| !l.is_ready() || l.inventory_pending()) || (st.links.is_empty() && (recent || known))
+            st.links.iter().any(|l| !Self::link_settled(l)) || (st.links.is_empty() && (recent || known))
         };
         if reconnecting {
             self.wait_until(TAB_WAIT, |st| {
-                st.tabs.contains_key(&tab) || (!st.links.is_empty() && st.links.iter().all(|l| l.is_ready() && !l.inventory_pending()))
+                st.tabs.contains_key(&tab) || (!st.links.is_empty() && st.links.iter().all(|l| Self::link_settled(l)))
             })
             .await;
         }
+    }
+
+    /// A caller-chosen id whose tab is away comes back with its browser's inventory (after a relay or worker restart):
+    /// wait for that, briefly, instead of failing at once.
+    pub async fn await_chosen_tab(&self, chosen: &str) {
+        if !browse_core::valid_chosen_id(chosen) {
+            return;
+        }
+        let owner = {
+            let st = self.st();
+            if st.tabs.tab_by_chosen(chosen).is_some() {
+                return;
+            }
+            let Some(tab) = st.tabs.away_tab_by_chosen(chosen) else {
+                return;
+            };
+            st.tabs.away_browser_key(tab).map(str::to_string)
+        };
+        let Some(owner) = owner else { return };
+        let pairings = crate::pairing::read_browser_pairings(&self.paths);
+        let should_wait = {
+            let st = self.st();
+            if st.tabs.away_tab_by_chosen(chosen).is_none() {
+                return;
+            }
+            let paired = pairings.get(&owner).is_some_and(|p| !Self::is_ffext_pairing(&st, &owner, p));
+            self.extension_key_reconnecting(&st, &owner, paired)
+        };
+        if should_wait {
+            self.wait_until(TAB_WAIT, |st| {
+                st.tabs.tab_by_chosen(chosen).is_some()
+                    || st.tabs.away_tab_by_chosen(chosen).is_none()
+                    || st.links.iter().any(|l| l.key == owner && Self::link_settled(l))
+            })
+            .await;
+        }
+    }
+
+    /// Waits briefly before `tabs list` for one named browser when it is reconnecting or still restoring its tabs,
+    /// without waiting on unrelated browsers.
+    async fn await_named_tabs_list(&self, name: &str) {
+        {
+            let st = self.st();
+            match st.browser_by_name(name) {
+                Some(BrowserRef::Direct(_)) => return,
+                Some(BrowserRef::Extension(link)) if Self::link_settled(&link) => return,
+                Some(BrowserRef::Extension(_)) | None => {}
+            }
+        }
+        let pairings = crate::pairing::read_browser_pairings(&self.paths);
+        let (keys, away_only) = {
+            let st = self.st();
+            match st.browser_by_name(name) {
+                Some(BrowserRef::Direct(_)) => return,
+                Some(BrowserRef::Extension(link)) if Self::link_settled(&link) => return,
+                Some(BrowserRef::Extension(link)) => (vec![link.key.clone()], false),
+                None => {
+                    let wanted = name.to_lowercase();
+                    let mut keys: Vec<String> = st
+                        .known_browser_keys(name)
+                        .filter(|key| !key.starts_with("driver:"))
+                        .map(str::to_string)
+                        .collect();
+                    if st.exact_browser_key(name).is_none() {
+                        for (key, pairing) in &pairings {
+                            if !Self::is_ffext_pairing(&st, key, pairing)
+                                && (key.as_str() == name
+                                    || pairing.id.as_deref() == Some(wanted.as_str())
+                                    || pairing.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
+                            {
+                                keys.push(key.clone());
+                            }
+                        }
+                    }
+                    keys.sort();
+                    keys.dedup();
+                    keys.retain(|key| {
+                        let paired = pairings.get(key).is_some_and(|p| !Self::is_ffext_pairing(&st, key, p));
+                        self.extension_key_reconnecting(&st, key, paired)
+                    });
+                    let away: Vec<String> = keys
+                        .iter()
+                        .filter(|key| st.tabs.away_browser_keys().any(|k| k == key.as_str()))
+                        .cloned()
+                        .collect();
+                    if !away.is_empty() { (away, true) } else { (keys, false) }
+                }
+            }
+        };
+        if keys.is_empty() {
+            return;
+        }
+        self.wait_until(TAB_WAIT, |st| {
+            if matches!(st.browser_by_name(name), Some(BrowserRef::Direct(_))) {
+                return true;
+            }
+            if st.links.iter().any(|l| keys.iter().any(|k| k == &l.key) && Self::link_settled(l)) {
+                return true;
+            }
+            away_only
+                && !st.links.iter().any(|l| keys.iter().any(|k| k == &l.key) && !Self::link_settled(l))
+                && keys.iter().all(|key| !st.tabs.away_browser_keys().any(|k| k == key.as_str()))
+        })
+        .await;
+    }
+
+    /// Waits briefly before `tabs list` while a paired extension is reconnecting or still restoring its tabs after a
+    /// relay or worker restart, so callers don't mistake a reconnect gap for an empty list. When `browser` is set,
+    /// waits only on that browser.
+    pub async fn await_tabs_list(&self, browser: Option<&str>) {
+        if let Some(name) = browser.map(str::trim).filter(|n| !n.is_empty()) {
+            self.await_named_tabs_list(name).await;
+            return;
+        }
+        let (away_keys, need_pairings) = {
+            let st = self.st();
+            let any_unsettled = st.links.iter().any(|l| !Self::link_settled(l));
+            let mut away_keys: Vec<String> = st.tabs.away_browser_keys().map(str::to_string).collect();
+            away_keys.sort();
+            away_keys.dedup();
+            if !any_unsettled && away_keys.is_empty() && st.any_connected() {
+                return;
+            }
+            let need_pairings = !away_keys.is_empty() || (!any_unsettled && st.links.is_empty() && !st.any_connected());
+            (away_keys, need_pairings)
+        };
+        let pairings = if need_pairings { crate::pairing::read_browser_pairings(&self.paths) } else { Default::default() };
+        let (pending_keys, wait_for_any, any_unsettled) = {
+            let st = self.st();
+            let any_unsettled = st.links.iter().any(|l| !Self::link_settled(l));
+            let pending_keys: Vec<String> = away_keys
+                .into_iter()
+                .filter(|key| {
+                    let paired = pairings.get(key).is_some_and(|p| !Self::is_ffext_pairing(&st, key, p));
+                    st.tabs.away_browser_keys().any(|k| k == key.as_str()) && self.extension_key_reconnecting(&st, key, paired)
+                })
+                .collect();
+            let wait_for_any = pending_keys.is_empty()
+                && !any_unsettled
+                && st.links.is_empty()
+                && !st.any_connected()
+                && pairings.iter().any(|(key, p)| !Self::is_ffext_pairing(&st, key, p) && self.extension_key_reconnecting(&st, key, true));
+            (pending_keys, wait_for_any, any_unsettled)
+        };
+        if !any_unsettled && pending_keys.is_empty() && !wait_for_any {
+            return;
+        }
+        self.wait_until(TAB_WAIT, |st| {
+            if !st.links.iter().all(|l| Self::link_settled(l)) {
+                return false;
+            }
+            if wait_for_any {
+                return !st.links.is_empty();
+            }
+            pending_keys.iter().all(|key| {
+                !st.tabs.away_browser_keys().any(|k| k == key.as_str())
+                    || st.links.iter().any(|l| l.key == *key && Self::link_settled(l))
+            })
+        })
+        .await;
     }
 
     /// Whether calls can use the tab, or why not. A tab the user didn't lend is not attached at all, so it is not a
     /// browse tab here.
     pub fn usable_tab(&self, tab: i64) -> anyhow::Result<()> {
         let st = self.st();
-        if st.tabs.get(&tab).is_some_and(|t| !t.closing) {
+        if st.tabs.is_open(tab) {
             return Ok(());
         }
         if st.tabs.contains_key(&tab) {
             bail!("Tab {tab} is closing.");
         }
-        if let Some(gone) = st.gone_tab(tab) {
+        if let Some(gone) = st.tabs.gone_tab(tab) {
             bail!("Tab {tab} is gone ({}). Open another with navigate (without tab), or list the tabs you can use with tabs.", gone.why);
         }
-        if st.reconnect_owners.values().any(|k| k.tab == tab) || st.restorable.values().any(|r| r.tab == tab) {
+        if st.tabs.is_away(tab) {
             bail!("Tab {tab} belongs to a browser that isn't connected right now. {}", self.not_connected_advice_for(&st));
         }
         bail!("Tab {tab} isn't a browse tab: browse didn't open it and the user didn't lend it. Open one with navigate (without tab), or list the tabs you can use with tabs.")
@@ -358,31 +531,31 @@ impl Relay {
     pub fn tab_summaries(&self) -> Vec<Value> {
         let st = self.st();
         let mut tabs: Vec<&crate::relay::Tab> = st.tabs.values().collect();
-        tabs.sort_by_key(|t| t.id);
+        tabs.sort_by_key(|t| t.id());
         tabs.iter()
             .map(|t| {
                 let browser = st.browser_id_of(t);
                 let mut value = json!({
-                    "tab": t.id,
-                    "targetId": t.target_id,
+                    "tab": t.id(),
+                    "targetId": t.target_id(),
                     "url": t.url,
                     "title": t.title,
                     "owner": t.owner.name(),
                     "lent": t.owner == Owner::User,
                     "browser": browser,
                     "lastUsed": t.last_used_at,
-                    "busy": st.tab_busy(t.id),
+                    "busy": st.tab_busy(t.id()),
                 });
-                if let Some(chosen) = &t.chosen {
-                    value["id"] = chosen.clone().into();
+                if let Some(chosen) = t.chosen() {
+                    value["id"] = chosen.into();
                 }
                 if let Some(group) = &t.options.group {
                     value["group"] = group.clone().into();
                 }
-                if t.crashed {
+                if st.tabs.is_crashed(t.id()) {
                     value["crashed"] = true.into();
                 }
-                if let Some(handoff) = st.handoff_for_tab(t.id) {
+                if let Some(handoff) = st.tabs.handoff(t.id()) {
                     value["handoff"] = json!({ "message": handoff.message, "startedAt": handoff.started_at });
                 }
                 value
@@ -402,16 +575,15 @@ impl Relay {
     pub fn idle_candidates(&self) -> Vec<IdleCandidate> {
         let st = self.st();
         st.tabs
-            .values()
+            .open_values()
             .filter(|t| {
                 (t.is_direct() || t.owner == Owner::User)
                     && !t.options.keep_open
-                    && !t.closing
                     && !t.is_focused()
-                    && st.handoff_for_tab(t.id).is_none()
-                    && !st.tab_busy(t.id)
+                    && !st.tabs.has_handoff(t.id())
+                    && !st.tab_busy(t.id())
             })
-            .map(|t| IdleCandidate { tab: t.id, owner: t.owner, direct: t.is_direct(), link_key: t.link_key.clone(), idle: t.last_used.elapsed() })
+            .map(|t| IdleCandidate { tab: t.id(), owner: t.owner, direct: t.is_direct(), link_key: t.link_key().to_string(), idle: t.last_used.elapsed() })
             .collect()
     }
 
@@ -492,7 +664,7 @@ impl Relay {
                     "default": selected && link.connected(),
                     "connected": link.connected(),
                     "version": link.version,
-                    "tabs": st.tabs.values().filter(|t| t.link_key == link.key).count(),
+                    "tabs": st.tabs.values().filter(|t| t.link_key() == link.key).count(),
                 });
                 if selected && st.preferred_browser.is_some() {
                     value["preferred"] = true.into();
@@ -517,7 +689,7 @@ impl Relay {
                 "default": selected && entry.connected(),
                 "connected": entry.connected(),
                 "version": entry.version,
-                "tabs": st.tabs.values().filter(|t| t.link_key == entry.key).count(),
+                "tabs": st.tabs.values().filter(|t| t.link_key() == entry.key).count(),
             });
             if selected && st.preferred_browser.is_some() {
                 value["preferred"] = true.into();
@@ -538,7 +710,7 @@ impl Relay {
             "reconnecting": reconnecting,
             "browsers": browsers,
             "pairingFailures": st.handshake.pairing_failures,
-            "activeTargets": st.tabs.len(),
+            "activeTargets": st.tabs.active_count(),
         });
         if let Some(preferred) = &st.preferred_browser {
             status["preferredBrowser"] = preferred.clone().into();
@@ -550,14 +722,10 @@ impl Relay {
     }
 }
 
-/// The read-only flag the relay knows for a tab, whether it is attached, remembered for a reconnecting browser
-/// (`reconnect_owners`), or held across a relay restart (`restorable`). None when nothing knows the tab.
+/// The read-only flag the relay knows for a tab, whether it is attached or away (reconnecting or held across a
+/// relay restart). None when nothing knows the tab.
 pub(crate) fn tab_read_only(st: &crate::relay::State, tab: TabId) -> Option<bool> {
-    st.tabs
-        .get(&tab)
-        .map(|entry| entry.options.read_only)
-        .or_else(|| st.reconnect_owners.values().find(|known| known.tab == tab).map(|known| known.options.read_only))
-        .or_else(|| st.restorable.values().find(|held| held.tab == tab).map(|held| held.options.read_only))
+    st.tabs.options(tab).map(|options| options.read_only)
 }
 
 /// Semantic policy enforced at the `TabDriver` boundary for every protocol the relay hosts (both Chrome extension
@@ -567,10 +735,27 @@ pub(crate) struct RelayTabPolicy {
     pub(crate) tab: TabId,
 }
 
+fn check_tab_input(st: &crate::relay::State, tab: TabId, action: &str) -> Result<(), String> {
+    if st.tabs.options(tab).is_none() {
+        return Err(format!("Tab {tab} is closed"));
+    }
+    if st.tabs.is_closing(tab) {
+        return Err(format!("Tab {tab} is closing"));
+    }
+    if st.tabs.is_away(tab) {
+        return Err(format!("Tab {tab} isn't attached"));
+    }
+    // Answering a JS dialog stays allowed during a handoff so a blocking dialog can still be accepted or dismissed.
+    if action != "dialog" && st.tabs.has_handoff(tab) {
+        return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl TabPolicy for RelayTabPolicy {
     fn is_read_only(&self) -> bool {
-        tab_read_only(&self.relay.st(), self.tab).unwrap_or(false)
+        tab_read_only(&self.relay.st(), self.tab).unwrap_or(true)
     }
 
     async fn check_navigation(&self, url: &str) -> Result<(), String> {
@@ -580,7 +765,7 @@ impl TabPolicy for RelayTabPolicy {
         if crate::drivers::is_javascript(url) {
             return Err("browse blocked navigate to a javascript: URL: run script with the evaluate tool instead".into());
         }
-        let options = self.relay.st().tabs.get(&self.tab).map(|t| t.options.clone()).unwrap_or_default();
+        let options = self.relay.st().tabs.options(self.tab).cloned().ok_or_else(|| format!("Tab {} is closed", self.tab))?;
         match self.relay.navigation_refusal(&options, Some(self.tab), "navigate", url).await {
             Some(refusal) => Err(refusal),
             None => Ok(()),
@@ -588,10 +773,7 @@ impl TabPolicy for RelayTabPolicy {
     }
 
     fn check_input(&self, action: &str) -> Result<(), String> {
-        if self.relay.st().handoffs.contains_key(&self.tab) {
-            return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
-        }
-        Ok(())
+        check_tab_input(&self.relay.st(), self.tab, action)
     }
 }
 
@@ -666,7 +848,7 @@ impl Browser for RelayBrowser {
         {
             let st = self.0.st();
             if let Some(entry) = st.tabs.get(&tab) {
-                let (state, live) = (entry.state.clone(), !entry.closing);
+                let (state, live) = (entry.state.clone(), !st.tabs.is_closing(tab));
                 drop(st);
                 // A call that starts by reading the tab's state (execute with `tab`) works in it from here on, so
                 // the tab stays busy even while the call waits before its first command.
@@ -675,10 +857,10 @@ impl Browser for RelayBrowser {
                 }
                 return Ok(state);
             }
-            if let Some(known) = st.reconnect_owners.values().find(|k| k.tab == tab) {
+            if let Some(known) = st.tabs.reconnect_owner_by_tab(tab) {
                 return Ok(known.state.clone());
             }
-            if let Some(gone) = st.gone_tab(tab) {
+            if let Some(gone) = st.tabs.gone_tab(tab) {
                 return Ok(gone.state.clone());
             }
         }
@@ -736,14 +918,14 @@ impl Browser for RelayBrowser {
         if !self.0.st().tabs.contains_key(&tab) {
             self.0.await_tab(tab).await;
         }
-        tab_read_only(&self.0.st(), tab).unwrap_or(false)
+        tab_read_only(&self.0.st(), tab).unwrap_or(true)
     }
 
     async fn check_input(&self, tab: TabId, action: &str) -> Result<(), String> {
-        if self.0.st().handoffs.contains_key(&tab) {
-            return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
+        if self.0.st().tabs.is_away(tab) {
+            self.0.await_tab(tab).await;
         }
-        Ok(())
+        check_tab_input(&self.0.st(), tab, action)
     }
 
     /// A numeric tab id, or a caller-chosen id like `work-mail`.
@@ -762,13 +944,13 @@ impl Relay {
             bail!("tab must be a numeric tab id (from navigate or tabs) or a chosen id like `work-mail` (lowercase letters, digits and dashes, starting with a letter), not {chosen:?}");
         }
         let st = self.st();
-        if let Some(tab) = st.tab_by_chosen(chosen) {
+        if let Some(tab) = st.tabs.tab_by_chosen(chosen) {
             return Ok(tab);
         }
-        if st.away_tab_by_chosen(chosen).is_some() {
+        if st.tabs.away_tab_by_chosen(chosen).is_some() {
             bail!("`{chosen}` is in a browser that isn't connected right now. Open that browser and try again; browse gives the tab back when it reconnects.");
         }
-        if let Some(gone) = st.gone_tab_by_chosen(chosen) {
+        if let Some(gone) = st.tabs.gone_tab_by_chosen(chosen) {
             bail!("`{chosen}` is gone ({}). Open it again with tabs {{ action: \"new\", id: \"{chosen}\", url }}, or list the tabs you can use with tabs.", gone.why);
         }
         bail!("No tab has the id `{chosen}`. Open it with tabs {{ action: \"new\", id: \"{chosen}\", url }}; tabs lists the tabs you can use.")

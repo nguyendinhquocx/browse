@@ -12,6 +12,7 @@ use crate::page::{TabEvent, TabPage};
 
 pub struct Before {
     seq: u64,
+    main_frame: String,
     url: String,
     tabs: Vec<TabId>,
     /// The main document's generation: a navigation that really replaced the document changes it.
@@ -22,6 +23,20 @@ fn generation(page: &TabPage) -> Option<u64> {
     page.frame(&page.main_frame()).map(|f| f.generation)
 }
 
+/// Reads the main frame's title after a completed navigation, recording protected-UI observation failures as warnings.
+pub(crate) async fn read_title(page: &TabPage, out: &mut Map<String, Value>) {
+    let main = page.main_frame();
+    match tokio::time::timeout(Duration::from_secs(2), page.call_value(&main, "frameInfo", vec![], false)).await {
+        Ok(Ok(info)) => {
+            out.insert("title".into(), info["title"].clone());
+        }
+        Ok(Err(error)) if crate::navigation::is_protected_ui_error(&error) => {
+            out.insert("warning".into(), json!(crate::navigation::observation_warning(&error)));
+        }
+        _ => {}
+    }
+}
+
 /// The tabs this tab's page opened (its popups), which become agent tabs too.
 async fn popups_of(ctx: &ToolContext, tab: TabId) -> anyhow::Result<Vec<browse_core::TabInfo>> {
     Ok(ctx.browser.tabs().await?.into_iter().filter(|t| t.opener == Some(tab)).collect())
@@ -29,7 +44,7 @@ async fn popups_of(ctx: &ToolContext, tab: TabId) -> anyhow::Result<Vec<browse_c
 
 pub async fn before(ctx: &ToolContext, page: &Arc<TabPage>) -> Before {
     let tabs = popups_of(ctx, page.tab()).await.map(|tabs| tabs.into_iter().map(|t| t.tab).collect()).unwrap_or_default();
-    Before { seq: page.event_seq(), url: page.main_url(), tabs, generation: generation(page) }
+    Before { seq: page.event_seq(), main_frame: page.main_frame(), url: page.main_url(), tabs, generation: generation(page) }
 }
 
 #[derive(Clone, Copy)]
@@ -70,8 +85,8 @@ pub async fn after(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, opti
         // A navigation the input started synchronously is announced before Chrome answers the input event, so it
         // is already queued; this short wait catches it and ones started a frame later.
         page.wait_until(Duration::from_millis(75), Duration::from_millis(50), |page| {
-            let (started, _) = started_navigation(&page.events_since(seq));
-            started || page.dialog().is_some()
+            let (started, committed) = started_navigation(&page.events_since(seq));
+            started || committed || page.dialog().is_some()
         })
         .await;
         let (started, committed) = started_navigation(&page.events_since(seq));
@@ -86,11 +101,27 @@ pub async fn after(ctx: &ToolContext, page: &Arc<TabPage>, before: &Before, opti
             let dcl_timeout = options.navigation_timeout.saturating_sub(started_at.elapsed()).max(Duration::from_millis(500));
             let waited_gen = generation(page);
             let wait_started = Instant::now();
-            let dcl_ready = page
-                .wait_until(dcl_timeout, Duration::from_millis(100), |page| {
+            let dcl_ready = if page.main_frame() != before.main_frame {
+                // A swapped-in main frame (such as an activated prerender) may already have passed DOMContentLoaded
+                // before activation and emit no new lifecycle event, so check readyState right away.
+                let main = page.main_frame();
+                let already_ready = page.lifecycle_has(&main, browse_core::LoadState::DomContentLoaded)
+                    || page.dialog().is_some()
+                    || matches!(
+                        tokio::time::timeout(Duration::from_millis(500).min(dcl_timeout), page.call_value(&main, "frameInfo", vec![], false)).await,
+                        Ok(Ok(info)) if matches!(info["readyState"].as_str(), Some("interactive" | "complete"))
+                    );
+                if already_ready {
+                    true
+                } else {
+                    crate::navigation::wait_lifecycle(page, browse_core::LoadState::DomContentLoaded, None, wait_started + dcl_timeout).await
+                }
+            } else {
+                page.wait_until(dcl_timeout, Duration::from_millis(100), |page| {
                     page.lifecycle_has(&page.main_frame(), browse_core::LoadState::DomContentLoaded) || page.dialog().is_some()
                 })
-                .await;
+                .await
+            };
             if !dcl_ready && page.dialog().is_none() {
                 return describe_aftermath(ctx, page, before, options, true, waited_gen, wait_started.elapsed()).await;
             }
@@ -177,7 +208,7 @@ async fn describe_aftermath(
             }
             Err(error) if crate::navigation::is_protected_ui_error(&error) => {
                 protected_ui = true;
-                out.insert("warning".into(), json!(error.to_string()));
+                out.insert("warning".into(), json!(crate::navigation::observation_warning(&error)));
             }
             _ => {}
         }
@@ -423,7 +454,7 @@ mod tests {
                 Mode::ErrorPage(status) => json!({
                     "readyState": "loading", "errorPage": true, "status": status, "netError": "net::ERR_CONNECTION_REFUSED",
                 }),
-                Mode::ProtectedUi => return Err(DriverError::Protocol("Another extension's popup is covering the page.".into())),
+                Mode::ProtectedUi => return Err(DriverError::ProtectedUi { message: "Another extension's popup is covering the page. Press Escape, then retry.".into(), interrupted: false }),
                 Mode::Fail => return Err(DriverError::Unsupported("frameInfo")),
                 Mode::PauseFrameInfo => {
                     self.probed.notify_one();
@@ -464,8 +495,8 @@ mod tests {
         async fn insert_text(&self, _: &str) -> DriverResult<()> {
             Ok(())
         }
-        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> DriverResult<browse_core::DragOutcome> {
-            Ok(browse_core::DragOutcome::NotDraggable)
+        async fn drag(&self, _: (f64, f64), _: (f64, f64), _: &[PointerStep], _: Modifiers) -> browse_core::DragDelivery {
+            browse_core::DragDelivery::Acked(browse_core::DragOutcome::NotDraggable)
         }
         async fn answer_dialog(&self, _: bool, _: Option<&str>) -> DriverResult<()> {
             self.resume.notified().await;
@@ -654,7 +685,10 @@ mod tests {
     #[tokio::test]
     async fn specific_warnings_take_priority_over_dcl_timeout() {
         let out = run(Mode::ProtectedUi).await;
-        assert!(out["warning"].as_str().unwrap().contains("Another extension's popup"));
+        let warning = out["warning"].as_str().unwrap();
+        assert!(warning.contains("Another extension's popup"), "{warning}");
+        let lower = warning.to_ascii_lowercase();
+        assert!(!lower.contains("retry") && !lower.contains("try again"), "{warning}");
         assert!(!out.contains_key("challenge"));
         let out = run(Mode::ErrorPage(None)).await;
         assert_eq!(out["warning"], format!("The browser could not load {SHOP} (net::ERR_CONNECTION_REFUSED) and shows its error page instead."));
@@ -752,5 +786,35 @@ mod tests {
             assert_eq!(out.contains_key("crashed"), reason == CloseReason::Crashed);
             assert!(!out.contains_key("warning"), "{out:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn swapped_main_frame_already_complete_returns_promptly_without_dcl_event() {
+        let (ctx, tab, page, before) = setup(Mode::Ready("complete")).await;
+        tab.start(SHOP);
+        tab.doc.store(2, Ordering::SeqCst);
+        tab.events.send(PageEvent::FrameDetached(FrameId::from("top"))).unwrap();
+        tab.events.send(PageEvent::FrameAttached(Frame {
+            id: FrameId::from("prerendered"),
+            parent: None,
+            url: SHOP.into(),
+            name: String::new(),
+            document: DocumentId(2),
+        })).unwrap();
+        tab.events.send(PageEvent::Committed {
+            frame: FrameId::from("prerendered"),
+            document: DocumentId(2),
+            navigation: None,
+            url: SHOP.into(),
+            name: String::new(),
+        }).unwrap();
+        assert!(page.wait_until(WAIT, WAIT, |p| p.main_frame() == "prerendered").await);
+        let started = Instant::now();
+        let out = after(&ctx, &page, &before, AfterOptions { navigation_timeout: Duration::from_secs(10), ..OPTIONS }).await;
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        assert_eq!(out["url"], SHOP);
+        assert_eq!(out["navigated"], true);
+        assert!(!out.contains_key("pending"), "{out:?}");
+        assert!(!out.contains_key("warning"), "{out:?}");
     }
 }

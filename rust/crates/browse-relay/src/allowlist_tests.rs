@@ -121,7 +121,7 @@ async fn restrict_requires_a_nonempty_url_from_the_direct_driver() {
     let fake = drivers_tests::FakeBrowser::new();
     drivers_tests::register(relay, &fake).await;
     let info = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap();
-    let target = relay.st().tabs[&info.tab].target_id.clone();
+    let target = relay.st().tabs[&info.tab].target_id().to_string();
     // Direct drivers have no extension Lab switch. Exercise the lookup used after that gate.
     let fresh = || crate::tools::fresh_tab_page(relay, info.tab, true, &target);
     fake.set_page_reply(&target, Some(""));
@@ -203,7 +203,11 @@ async fn restrict_rejects_a_reply_after_the_tab_reconnects_or_is_lent_again() {
         let urls = TargetUrls::default();
         let (h, seen, _events) = tab_to_restrict(&urls).await;
         let relay = &h.handle.relay;
-        let state = relay.st().tabs[&720].state.clone();
+        let (state, old_epoch) = {
+            let st = relay.st();
+            let entry = &st.tabs[&720];
+            (entry.state.clone(), entry.attachment_epoch)
+        };
         urls.lock().unwrap().queued.insert(720, VecDeque::from(["https://example.com/old".into(), "https://example.com/form".into()]));
         reject_stale_reply(&h, &seen, async {
             if reconnect {
@@ -221,9 +225,9 @@ async fn restrict_rejects_a_reply_after_the_tab_reconnects_or_is_lent_again() {
             let st = relay.st();
             let entry = &st.tabs[&720];
             assert_eq!(Arc::ptr_eq(&entry.state, &state), reconnect);
-            assert_eq!(entry.target_id, "T720");
+            assert_eq!(entry.target_id(), "T720");
             assert_eq!(entry.nav_seq, 0);
-            assert_eq!(entry.extension().unwrap().reattach_epoch, 0);
+            assert_ne!(entry.attachment_epoch, old_epoch);
         }).await;
     }
 }
@@ -424,4 +428,370 @@ async fn a_commit_before_the_popup_is_routed_still_closes_it() {
     eventually("the popup to close", || seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == 111)).await;
     eventually("the popup to leave the tabs list", || !relay.st().tabs.contains_key(&111)).await;
     assert!(relay.st().tabs[&opener].warnings.iter().any(|w| w.contains("Domain allowlist")), "a closed popup's news goes to its opener");
+}
+
+/// A `Page.getFrameTree` lookup (or its fenced remediation) from a superseded link must not warn, blank, or close the
+/// successor link's tab sharing the same relay tab id.
+#[tokio::test]
+async fn a_stale_frame_lookup_does_not_touch_a_successor_links_tab() {
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let profile = "profile-stale-frame";
+    let mut socket1 = pair_with_token(h.handle.port(), &h.paths, profile).await;
+    send(&mut socket1, json!({ "method": "ready" })).await;
+    eventually("first link", || relay.st().connected()).await;
+    let link1 = relay.st().links[0].clone();
+
+    let options = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
+    let (tab, epoch1) = {
+        use crate::relay::{TabInit, TabKey};
+        let mut st = relay.st();
+        let tab = st.relay_tab_id(&link1.key, 730);
+        let epoch = st.next_epoch();
+        let mut init = TabInit::test_extension("T730-old", epoch);
+        init.url = "https://example.com/".into();
+        init.options = options.clone();
+        init.fresh_popup = true;
+        st.tabs.publish(TabKey { id: tab, link_key: link1.key.clone(), target_id: "T730-old".into(), chosen: None }, init);
+        st.tabs.get_mut(&tab).unwrap().extension_mut().unwrap().frame_lookup = true;
+        (tab, epoch)
+    };
+    relay.look_up_main_frame(&link1, tab, 730, epoch1, Some("https://evil.test/".into()));
+    let stale_req_id = loop {
+        let msg = next(&mut socket1).await;
+        if msg["method"] == "debugger.sendCommand" && msg["params"]["method"] == "Page.getFrameTree" {
+            break msg["id"].as_u64().unwrap();
+        }
+    };
+
+    // Same-link reattach/eviction advances attachment_epoch: the in-flight lookup and a new stale-epoch lookup must
+    // not mutate, warn, blank, or close the replacement attachment, nor clear its own in-flight `frame_lookup`.
+    let epoch2 = {
+        let mut st = relay.st();
+        let next_epoch = st.next_epoch();
+        let entry = st.tabs.get_mut(&tab).unwrap();
+        entry.attachment_epoch = next_epoch;
+        entry.extension_mut().unwrap().frame_lookup = true;
+        next_epoch
+    };
+    link1.handle_response(&json!({
+        "id": stale_req_id,
+        "result": { "frameTree": { "frame": { "id": "PRERENDERED", "url": "https://evil.test/" } } },
+    }));
+    relay.look_up_main_frame(&link1, tab, 730, epoch1, Some("https://evil.test/".into()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let st = relay.st();
+        let entry = st.tabs.get(&tab).expect("same-link replacement stays open");
+        assert!(entry.warnings.is_empty(), "stale-epoch lookup must not warn same-link replacement");
+        assert!(!st.tabs.is_closing(tab) && entry.fresh_popup, "stale-epoch lookup must not close or clear fresh_popup");
+        assert_eq!(entry.main_frame.as_deref(), Some("T730-old"));
+        assert!(entry.extension().unwrap().frame_lookup, "stale-epoch lookup must not clear replacement frame_lookup");
+    }
+
+    relay.look_up_main_frame(&link1, tab, 730, epoch2, Some("https://evil.test/".into()));
+    let req_id = loop {
+        let msg = next(&mut socket1).await;
+        assert_ne!(msg["method"], "tabs.remove", "stale-epoch lookup must not remove same-link replacement");
+        if msg["method"] == "debugger.sendCommand" {
+            let cdp = msg["params"]["method"].as_str().unwrap_or("");
+            assert!(cdp != "Page.stopLoading" && cdp != "Page.navigate", "stale-epoch lookup must not blank same-link replacement");
+            if cdp == "Page.getFrameTree" {
+                break msg["id"].as_u64().unwrap();
+            }
+        }
+    };
+
+    // Detach link1 without rejecting its pending RPC yet so a late Ok reply arrives after link2 owns tab 730.
+    let detached = {
+        let mut st = relay.st();
+        crate::tabs::detach_link_locked(&mut st, &link1).expect("link1 active")
+    };
+    let socket2 = pair_with_token(h.handle.port(), &h.paths, profile).await;
+    let (seen2, events2) = fake_extension(socket2, 730);
+    events2.send(json!({ "method": "ready" })).unwrap();
+    eventually("second link", || relay.st().links.iter().any(|l| !Arc::ptr_eq(l, &link1) && l.connected())).await;
+    let opened = h.handle.browser().open_tab(None, &options).await.unwrap();
+    assert_eq!(opened.tab, tab);
+    let opened_epoch = {
+        let mut st = relay.st();
+        let entry = st.tabs.get_mut(&tab).unwrap();
+        entry.fresh_popup = true;
+        entry.attachment_epoch
+    };
+
+    link1.handle_response(&json!({
+        "id": req_id,
+        "result": { "frameTree": { "frame": { "id": "PRERENDERED", "url": "https://evil.test/" } } },
+    }));
+    relay.look_up_main_frame(&link1, tab, 730, opened_epoch, Some("https://evil.test/".into()));
+    relay.spawn_allowlist_remediation(tab, "https://evil.test/", false, Some((link1.clone(), 730, opened_epoch)));
+    relay.spawn_allowlist_remediation(tab, "https://evil.test/", true, Some((link1.clone(), 730, opened_epoch)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(seen2.cdp("Page.stopLoading").is_empty(), "stale lookup must not stop successor tab");
+    assert!(seen2.cdp("Page.navigate").is_empty(), "stale lookup must not blank successor tab");
+    assert!(seen2.commands("tabs.remove").is_empty(), "stale lookup must not close successor tab");
+    {
+        let st = relay.st();
+        let entry = st.tabs.get(&tab).expect("successor tab stays open");
+        assert!(entry.warnings.is_empty(), "stale lookup must not warn successor tab");
+        assert!(!st.tabs.is_closing(tab), "stale lookup must not mark successor tab closing");
+        assert!(entry.fresh_popup, "stale lookup must not clear successor fresh_popup");
+        assert_ne!(entry.main_frame.as_deref(), Some("PRERENDERED"));
+    }
+    relay.finish_link_closed(&link1, detached, "Extension replaced");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fenced_allowlist_remediation_never_blanks_or_removes_a_replacement_attachment() {
+    use crate::link::{CloseCause, RpcError};
+    use crate::relay::{AttachEvent, BlockCause, ExtAttribution, TabInit, TabKey};
+
+    type Gate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+    #[derive(Default)]
+    struct Gates {
+        stop: Option<Gate>,
+        remove: Option<Gate>,
+    }
+
+    let h = harness().await;
+    let relay = h.handle.relay.clone();
+    let socket = pair_with_token(h.handle.port(), &h.paths, "profile-fenced-remediation").await;
+    let (mut sink, mut stream) = socket.split();
+    let (replies, mut replies_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        while let Some(message) = replies_rx.recv().await {
+            if sink.send(Message::Text(message.to_string().into())).await.is_err() {
+                break;
+            }
+        }
+    });
+    let seen = Arc::new(Seen::default());
+    let gates = Arc::new(Mutex::new(Gates::default()));
+    let (record, gates_rx, reply_tx) = (seen.clone(), gates.clone(), replies.clone());
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = stream.next().await {
+            let Message::Text(text) = message else { continue };
+            let command: Value = serde_json::from_str(&text).unwrap();
+            record.0.lock().unwrap().push(command.clone());
+            let Some(id) = command["id"].as_u64() else { continue };
+            let params = &command["params"];
+            let result = match command["method"].as_str().unwrap_or("") {
+                "tabs.create" => json!({ "tabId": 810, "windowId": 1310, "rule": "last-focused" }),
+                "tabs.remove" => {
+                    let gate = gates_rx.lock().unwrap().remove.take();
+                    if let Some((entered, release)) = gate {
+                        let tx = reply_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = entered.send(());
+                            let _ = release.await;
+                            let _ = tx.send(json!({ "id": id, "result": {} }));
+                        });
+                        continue;
+                    }
+                    json!({})
+                }
+                "debugger.sendCommand" => match params["method"].as_str().unwrap_or("") {
+                    "Target.getTargetInfo" => {
+                        let tab = params["tabId"].as_i64().unwrap();
+                        json!({ "targetInfo": { "targetId": format!("T{tab}"), "type": "page", "url": "about:blank", "title": "", "attached": true } })
+                    }
+                    "Page.stopLoading" => {
+                        let gate = gates_rx.lock().unwrap().stop.take();
+                        if let Some((entered, release)) = gate {
+                            let tx = reply_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = entered.send(());
+                                let _ = release.await;
+                                let _ = tx.send(json!({ "id": id, "result": {} }));
+                            });
+                            continue;
+                        }
+                        json!({})
+                    }
+                    _ => json!({}),
+                },
+                _ => json!({}),
+            };
+            let _ = reply_tx.send(json!({ "id": id, "result": result }));
+        }
+    });
+    replies.send(json!({ "method": "ready" })).unwrap();
+    eventually("the browser to connect", || relay.st().connected()).await;
+
+    let tab = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let (link, local) = relay.st().browser_tab(tab).unwrap();
+
+    let replace = |target_id: &str, block: bool| {
+        let mut st = relay.st();
+        let next = st.next_epoch();
+        let link_key = st.tabs[&tab].link_key().to_string();
+        st.tabs.publish(TabKey { id: tab, link_key, target_id: target_id.into(), chosen: None }, TabInit::test_extension(target_id, next));
+        if block {
+            st.tabs.get_mut(&tab).unwrap().extension_mut().unwrap().apply_attach(AttachEvent::Blocked(BlockCause::ProtectedUi { ext_id: ExtAttribution::Explicit("replacement".into()) }));
+        }
+        next
+    };
+
+    // 1. Same-link/local replacement before blanking: neither stopLoading nor navigate is enqueued, and
+    //    `debugger_on_fenced` rejects the stale epoch instead of snapshotting the replacement's.
+    let stale = relay.st().tabs[&tab].attachment_epoch;
+    let epoch = replace("T-before-blank", false);
+    relay.remediate_allowlist_fenced(&link, tab, local, stale, false).await;
+    let err = relay.debugger_on_fenced(&link, tab, local, Some(stale), None, "Page.stopLoading", json!({}), None).await.unwrap_err();
+    assert!(matches!(err, RpcError::Closed { cause: CloseCause::TargetClosed, interrupted: false, .. }), "{err:?}");
+    link.call("ping", Value::Null, None).await.unwrap();
+    assert!(seen.cdp("Page.stopLoading").is_empty());
+    assert!(seen.cdp("Page.navigate").is_empty());
+
+    // 2. Replacement while `Page.stopLoading` is in flight: the stale `Ok` reply must not clear the replacement's
+    //    block, and `Page.navigate(about:blank)` must not be enqueued.
+    let (stop_entered_tx, stop_entered_rx) = tokio::sync::oneshot::channel();
+    let (stop_release_tx, stop_release_rx) = tokio::sync::oneshot::channel();
+    gates.lock().unwrap().stop = Some((stop_entered_tx, stop_release_rx));
+    let (r, l) = (relay.clone(), link.clone());
+    let blanking = tokio::spawn(async move { r.remediate_allowlist_fenced(&l, tab, local, epoch, false).await });
+    stop_entered_rx.await.unwrap();
+    let epoch = replace("T-mid-blank", true);
+    let _ = stop_release_tx.send(());
+    blanking.await.unwrap();
+    link.call("ping", Value::Null, None).await.unwrap();
+    assert_eq!(seen.cdp("Page.stopLoading").len(), 1);
+    assert!(seen.cdp("Page.navigate").is_empty(), "replacement must not be navigated to about:blank");
+    {
+        let st = relay.st();
+        let attach = &st.tabs[&tab].extension().unwrap().attach;
+        assert!(attach.is_protected_ui(), "stale stopLoading reply must not clear replacement block");
+        assert_eq!(attach.blocking_ext_id(), Some("replacement"));
+    }
+
+    // 3. Same-link/local replacement before popup removal: `tabs.remove` is not enqueued and `closing` stays false.
+    let stale_popup = epoch;
+    let epoch = replace("T-before-remove", false);
+    relay.remediate_allowlist_fenced(&link, tab, local, stale_popup, true).await;
+    link.call("ping", Value::Null, None).await.unwrap();
+    assert!(seen.commands("tabs.remove").is_empty());
+    assert!(!relay.st().tabs.is_closing(tab));
+
+    // 4. Replacement while `tabs.remove` is in flight: the stale reply must not remove the replacement tab.
+    let (remove_entered_tx, remove_entered_rx) = tokio::sync::oneshot::channel();
+    let (remove_release_tx, remove_release_rx) = tokio::sync::oneshot::channel();
+    gates.lock().unwrap().remove = Some((remove_entered_tx, remove_release_rx));
+    let (r, l) = (relay.clone(), link.clone());
+    let closing = tokio::spawn(async move { r.remediate_allowlist_fenced(&l, tab, local, epoch, true).await });
+    remove_entered_rx.await.unwrap();
+    assert!(relay.st().tabs.is_closing(tab));
+    let _ = replace("T-mid-remove", false);
+    let _ = remove_release_tx.send(());
+    closing.await.unwrap();
+    {
+        let st = relay.st();
+        let entry = st.tabs.get(&tab).expect("stale tabs.remove reply must not drop replacement");
+        assert_eq!(entry.target_id(), "T-mid-remove");
+        assert!(!st.tabs.is_closing(tab));
+    }
+
+    // 5. Replacement committed while holding `State` as remediation contends for it: neither blanking nor popup
+    //    removal can enqueue against the superseded epoch.
+    for popup in [false, true] {
+        let stale = relay.st().tabs[&tab].attachment_epoch;
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let r_lock = relay.clone();
+        let holder = std::thread::spawn(move || {
+            let mut st = r_lock.st();
+            let _ = locked_tx.send(());
+            go_rx.recv().unwrap();
+            let next = st.next_epoch();
+            let link_key = st.tabs[&tab].link_key().to_string();
+            let target_id = format!("T-contended-{popup}");
+            st.tabs.publish(TabKey { id: tab, link_key, target_id: target_id.clone(), chosen: None }, TabInit::test_extension(&target_id, next));
+        });
+        locked_rx.await.unwrap();
+        let (r, l) = (relay.clone(), link.clone());
+        let task = tokio::spawn(async move { r.remediate_allowlist_fenced(&l, tab, local, stale, popup).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        go_tx.send(()).unwrap();
+        holder.join().unwrap();
+        task.await.unwrap();
+        link.call("ping", Value::Null, None).await.unwrap();
+    }
+    assert_eq!(seen.cdp("Page.stopLoading").len(), 1);
+    assert!(seen.cdp("Page.navigate").is_empty());
+    assert_eq!(seen.commands("tabs.remove").len(), 1);
+    assert!(!relay.st().tabs.is_closing(tab));
+
+    // 6. Matching epoch still blanks and closes the tab normally.
+    let current = relay.st().tabs[&tab].attachment_epoch;
+    relay.remediate_allowlist_fenced(&link, tab, local, current, false).await;
+    assert_eq!(seen.cdp("Page.stopLoading").len(), 2);
+    assert_eq!(seen.cdp("Page.navigate").len(), 1);
+    assert_eq!(seen.cdp("Page.navigate")[0]["params"]["params"]["url"], "about:blank");
+    relay.remediate_allowlist_fenced(&link, tab, local, current, true).await;
+    assert_eq!(seen.commands("tabs.remove").len(), 2);
+    assert!(!relay.st().tabs.contains_key(&tab));
+}
+
+#[tokio::test]
+async fn policy_check_navigation_enforces_away_allowlist_and_fails_closed_when_gone() {
+    use browse_core::{TabPolicy, TabState};
+    use crate::browser::RelayTabPolicy;
+    use crate::relay::{KnownOwner, Owner};
+
+    let (h, _seen, _events) = connected("profile-policy-away", 800).await;
+    let relay = h.handle.relay.clone();
+    let strict = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
+
+    {
+        let mut st = relay.st();
+        assert!(st.tabs.insert_reconnect(
+            "T-rec".into(),
+            KnownOwner {
+                tab: 851,
+                owner: Owner::Relay,
+                browser: "profile-policy-away".into(),
+                options: strict.clone(),
+                opener: None,
+                state: Arc::new(TabState::default()),
+                created_at: String::new(),
+                chosen: None,
+            },
+        ));
+        assert!(st.tabs.insert_restorable(crate::registry::PersistedTab {
+            tab: 852,
+            local_tab: Some(852),
+            target_id: "T-rest".into(),
+            browser_key: "profile-policy-away".into(),
+            opener: None,
+            options: strict.clone(),
+            created_at: String::new(),
+            chosen: None,
+            lent: false,
+        }));
+    }
+
+    for tab in [851, 852] {
+        let policy = RelayTabPolicy { relay: relay.clone(), tab };
+        assert!(policy.check_navigation("https://example.com/ok").await.is_ok(), "tab {tab} allows listed origin");
+        let err = policy.check_navigation("https://evil.test/").await.unwrap_err();
+        assert!(err.contains("allowlist"), "tab {tab} must enforce allowlist while away: {err}");
+    }
+
+    // A gone tab and an unknown tab both fail closed instead of defaulting to an empty allowlist.
+    let live = h.handle.browser().open_tab(None, &strict).await.unwrap().tab;
+    relay.remove_tab(live, crate::tabs::Release { gone: true, ..Default::default() }, "target-closed");
+    assert!(relay.st().tabs.gone_tab(live).is_some());
+    let browser = h.handle.browser();
+    for tab in [live, 9999] {
+        let policy = RelayTabPolicy { relay: relay.clone(), tab };
+        assert!(policy.is_read_only(), "tab {tab} must fail closed as read-only");
+        let input_err = policy.check_input("click").unwrap_err();
+        assert!(input_err.contains("is closed"), "tab {tab} policy input must fail closed: {input_err}");
+        assert!(browser.read_only(tab).await, "browser.read_only({tab}) must fail closed");
+        let browser_err = browser.check_input(tab, "click").await.unwrap_err();
+        assert!(browser_err.contains("is closed"), "browser.check_input({tab}) must fail closed: {browser_err}");
+        let err = policy.check_navigation("https://example.com/").await.unwrap_err();
+        assert!(err.contains("is closed"), "tab {tab} must fail closed: {err}");
+    }
 }

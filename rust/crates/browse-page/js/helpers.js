@@ -43,7 +43,11 @@
     return `"${short.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
   }
   const hiddenFromAria = (element) => {
-    if (element.closest("[aria-hidden='true']")) return true
+    for (let current = element; current; ) {
+      if (current.closest("[aria-hidden='true' i]")) return true
+      const treeRoot = current.getRootNode?.()
+      current = typeof ShadowRoot !== "undefined" && treeRoot instanceof ShadowRoot ? treeRoot.host : null
+    }
     const visible = element.checkVisibility?.({ visibilityProperty: true })
     if (visible !== undefined) return !visible
     const style = getComputedStyle(element)
@@ -491,11 +495,11 @@
     },
     refStale(id, role, name, selector) {
       const naming = createNaming()
+      const was = name === "" ? `unnamed ${role}` : `${role} ${quoted(name ?? "")}`
       const remembered = this.refElements?.get(id)?.deref()
       if (remembered && remembered.isConnected && this.refMoved(id, remembered)) {
-        return `ref ${id} is stale: ${role} ${quoted(name ?? "")} is still on the page, but the page reused its row for another item; call snapshot again`
+        return `ref ${id} is stale: ${was} is still on the page, but the page reused its row for another item; call snapshot again`
       }
-      const was = `${role} ${quoted(name ?? "")}`
       if (this.refLostTwin(id, remembered)) return `ref ${id} is stale: ${was} is gone; the page removed or re-rendered it; call snapshot again`
       const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
       const current = bySelector.length === 1 ? bySelector[0] : undefined
@@ -727,13 +731,18 @@
       return "ok"
     },
     // Centers the element unless it is already fully in view (clipping scroll containers and iframes included).
+    // Returns false when skipped, "moved" when the element shifted inside this frame, or "called" when
+    // scrollIntoView ran without moving it locally (an ancestor frame may still have scrolled).
     async scrollIntoView(element) {
       if (document.visibilityState === "visible") {
-        if ((await viewportRatio(element)) === 1) return
+        if ((await viewportRatio(element)) === 1) return false
       } else if (isFullyVisibleInViewport(element)) {
-        return
+        return false
       }
+      const before = rectOf(element)
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
+      const after = rectOf(element)
+      return Math.hypot(before.x - after.x, before.y - after.y) >= 0.5 ? "moved" : "called"
     },
     // The least scrolling that brings the element into view, so what is on screen with it mostly stays (drag brings its
     // source back this way after scrolling to the target).
@@ -805,7 +814,18 @@
     },
 
     // Input preparation.
-    fill(element, value) {
+    fill(element, value, selectOnly) {
+      if (selectOnly) {
+        const target = this.inj.retarget(element, "follow-label")
+        if (!target) return "error:notconnected"
+        if (
+          target.nodeName.toLowerCase() === "input" &&
+          typeof target.type === "string" &&
+          ["color", "date", "time", "datetime-local", "month", "range", "week"].includes(target.type.toLowerCase())
+        ) {
+          return "needsvalue"
+        }
+      }
       return this.inj.fill(element, value)
     },
     focus(element) {
