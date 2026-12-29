@@ -134,11 +134,22 @@ return {{
 
     // Reads through an iframe that isn't on the page answer at once, as in the main page, instead of waiting and throwing.
     let absent = h
-        .value(r###"const b = page.frameLocator("#captcha").locator("button"); const start = Date.now(); const r = [await b.isVisible(), await b.isHidden(), await b.count(), (await b.all()).length, await b.allTextContents()]; return { r, fast: Date.now() - start < 2000 }"###)
+        .value(r###"const b = page.frameLocator("#captcha").locator("button"); const start = Date.now(); const r = [await b.isVisible(), await b.isHidden(), await b.count(), (await b.all()).length, await b.allTextContents(), await b.allInnerTexts()]; return { r, fast: Date.now() - start < 2000 }"###)
         .await;
-    assert_eq!(absent, json!({ "r": [false, true, 0, 0, []], "fast": true }));
+    assert_eq!(absent, json!({ "r": [false, true, 0, 0, [], []], "fast": true }));
     let inside = h.value(r###"return [await page.frameLocator("iframe[title=Pay]").locator("button").count(), await page.frameLocator("iframe[title=Pay]").locator("#nope").isVisible()]"###).await;
     assert_eq!(inside, json!([1, false]));
+
+    // evaluateAll waits for the iframe and throws when it is missing instead of running the callback in the main frame.
+    let missing_eval = h
+        .value(r###"page.setDefaultTimeout(300); let error = null; try { await page.frameLocator("#captcha").locator("button").evaluateAll((els) => { document.body.dataset.leaked = "1"; return document.title }) } catch (e) { error = e.name } finally { page.setDefaultTimeout(undefined) } const leaked = await page.evaluate(() => document.body.dataset.leaked ?? null); return { error, leaked }"###)
+        .await;
+    assert_eq!(missing_eval, json!({ "error": "TimeoutError", "leaked": null }));
+    // When the iframe is present and nothing matches, evaluateAll still runs inside that iframe with an empty list.
+    let empty_in_frame = h
+        .value(r###"return await page.frameLocator("iframe[title=Pay]").locator("#nope").evaluateAll((els) => { const b = document.querySelector("button"); return { n: els.length, btn: b ? b.textContent : null, hasSave: !!document.querySelector("#save"), title: document.title } })"###)
+        .await;
+    assert_eq!(empty_in_frame, json!({ "n": 0, "btn": "paid", "hasSave": false, "title": "" }));
 
     // Strictness and clear errors.
     let (text, output) = h.run(r###"await page.locator("li.item").click({ timeout: 2000 })"###).await;
@@ -152,6 +163,30 @@ return {{
     let text = h.script(r###"await page.click("text=Next page"); await page.waitForURL("**/next"); const t = await page.title(); await page.goBack(); return t"###).await;
     assert!(text.starts_with("Next") && text.contains("navigation"), "{text}");
     assert_eq!(h.value("page.url()").await, url);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dispatch_event_uses_the_class_for_its_type() {
+    let h = harness!();
+    let url = h.server.page(
+        "/dispatch",
+        r###"<!doctype html><title>Dispatch</title>
+<form onsubmit="event.preventDefault(); log.textContent += 'submitted '"><input type="checkbox" id="terms"><button id="save">Save</button></form>
+<input id="q" onkeydown="log.textContent += 'key=' + event.key + ' '">
+<pre id="log"></pre>"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?})
+await page.locator("#terms").dispatchEvent("click")
+await page.locator("#save").dispatchEvent("click")
+await page.dispatchEvent("#q", "keydown", {{ key: "Enter" }})
+return {{ checked: await page.locator("#terms").isChecked(), log: await page.locator("#log").textContent() }}
+"###
+        ))
+        .await;
+    assert_eq!(result, json!({ "checked": true, "log": "submitted key=Enter " }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -377,6 +412,37 @@ return out
         ))
         .await;
     assert_eq!(result, json!({ "click": "ok", "waitForSelector": "ok", "waitForFunction": "ok", "setDefaultTimeout": "ok" }));
+}
+
+/// State reads on a label follow it to its control, as `check()` does and as in Playwright.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn state_reads_on_a_label_follow_it_to_its_control() {
+    let h = harness!();
+    let url = h.server.page(
+        "/label",
+        r###"<!doctype html><label><input type="checkbox" id="terms"> I accept the terms</label>
+<label>Coupon <input id="coupon" value="SAVE10" disabled></label><label for="code">Code</label><input id="code" value="X1">"###,
+    );
+    let result = h
+        .value(&format!(
+            r###"
+await page.goto({url:?});
+const terms = page.getByText("I accept the terms")
+const before = await terms.isChecked()
+await terms.check()
+const coupon = page.getByText("Coupon")
+const code = page.getByText("Code")
+return {{
+  terms: [before, await terms.isChecked()],
+  coupon: [await coupon.isDisabled(), await coupon.isEditable(), await coupon.inputValue()],
+  code: [await code.isDisabled(), await code.isEditable(), await code.inputValue()],
+}}
+"###
+        ))
+        .await;
+    assert_eq!(result["terms"], json!([false, true]), "{result}");
+    assert_eq!(result["coupon"], json!([true, false, "SAVE10"]), "{result}");
+    assert_eq!(result["code"], json!([false, true, "X1"]), "{result}");
 }
 
 const COUNTER: &str = r###"<!doctype html><html><body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="315" height="100">

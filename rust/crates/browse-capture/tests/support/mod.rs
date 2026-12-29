@@ -108,10 +108,11 @@ pub async fn launch_with(extra: &[&str]) -> Option<(Chrome, Arc<WsCdp>)> {
         "--force-device-scale-factor=2",
         "--window-size=800,600",
     ]);
+    command.args(browse_core::testing::CHROMIUM_EXTRA_ARGS);
     #[cfg(target_os = "linux")]
     command.arg("--disable-dev-shm-usage");
     #[cfg(target_os = "macos")]
-    command.args(["--use-mock-keychain", "--password-store=basic"]);
+    command.arg("--use-mock-keychain");
     command
         .args(extra)
         .arg(format!("--user-data-dir={}", profile.display()))
@@ -122,13 +123,20 @@ pub async fn launch_with(extra: &[&str]) -> Option<(Chrome, Arc<WsCdp>)> {
         .kill_on_drop(true);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) if required => panic!("Chromium at {} did not start: {error}", binary.display()),
-        Err(_) => return None,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&profile);
+            if required {
+                panic!("Chromium at {} did not start: {error}", binary.display());
+            }
+            return None;
+        }
     };
     let stderr = child.stderr.take().expect("piped stderr");
+    let mut chrome = Chrome { child, profile, _slot: slot };
     let mut lines = tokio::io::BufReader::new(stderr).lines();
     let mut seen = Vec::new();
-    let url = tokio::time::timeout(Duration::from_secs(30), async {
+    let timeout = browse_core::testing::CHROMIUM_LAUNCH_TIMEOUT;
+    let waited = tokio::time::timeout(timeout, async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(url) = line.strip_prefix("DevTools listening on ") {
                 return Some(url.trim().to_string());
@@ -139,20 +147,19 @@ pub async fn launch_with(extra: &[&str]) -> Option<(Chrome, Arc<WsCdp>)> {
         }
         None
     })
-    .await
-    .ok()
-    .flatten();
-    let Some(url) = url else {
+    .await;
+    let timed_out = waited.is_err();
+    let Some(url) = waited.ok().flatten() else {
+        let reason = browse_core::testing::launch_failure_reason(timed_out, timeout, chrome.child.try_wait());
         assert!(
             !required,
-            "Chromium at {} never printed a DevTools WebSocket URL; stderr:\n{}",
+            "Chromium at {} never printed a DevTools WebSocket URL ({reason}); stderr:\n{}",
             binary.display(),
             seen.join("\n")
         );
         return None;
     };
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    let chrome = Chrome { child, profile, _slot: slot };
     let (socket, _) = tokio_tungstenite::connect_async(url).await.expect("devtools websocket");
     let (mut sink, mut stream) = socket.split();
     let (out, mut outgoing) = mpsc::unbounded_channel::<String>();
@@ -232,6 +239,11 @@ pub const PAGE: &str = r#"<!doctype html><html><head><title>t</title><style>body
 window.go = () => fetch('/api?access_token=supersecretquery123&page=2', { method: 'POST', headers: { 'Authorization': 'Bearer abcdefghijklmnopqrstuvwxyz', 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'dax', password: 'hunter2hunter2' }) }).then(r => r.json())
 </script></body></html>"#;
 
+/// A short scroll box with rows scrolled out of it, above a block that shows where the hidden rows would paint.
+pub const SCROLLBOX: &str = r#"<!doctype html><style>body{margin:0} #list{height:200px;overflow:auto} .row{height:50px;background:#9e9} #row9{background:red} #below{height:600px;background:blue}</style>
+<div id="list"></div><div id="below"></div>
+<script>for (let i = 0; i < 20; i++) list.insertAdjacentHTML("beforeend", `<div class="row" id="row${i}">Row ${i}</div>`)</script>"#;
+
 pub async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -273,6 +285,8 @@ pub async fn serve() -> u16 {
                     ("text/html", "", format!("<!doctype html><body><iframe src=\"http://localhost:{port}/frame\"></iframe></body>"))
                 } else if path.starts_with("/frame") {
                     ("text/html", "", "<!doctype html><body><p>frame</p><script>console.log('from frame')</script></body>".into())
+                } else if path.starts_with("/scrollbox") {
+                    ("text/html", "", SCROLLBOX.into())
                 } else if path.starts_with("/tall") {
                     ("text/html", "", "<!doctype html><body style=\"margin:0\"><div style=\"height:12000px;background:linear-gradient(red,blue)\"></div></body>".into())
                 } else {

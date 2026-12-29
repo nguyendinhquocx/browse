@@ -59,17 +59,23 @@ impl Fake {
 #[async_trait]
 impl BiDiTransport for Fake {
     async fn send(&self, method: &str, params: Value) -> Result<Value, BiDiError> {
+        self.send_detached(method, params)?.await
+    }
+
+    fn send_detached(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<crate::transport::BiDiReply, BiDiError> {
         self.sent.lock().unwrap().push((method.to_string(), params.clone()));
-        match method {
-            "session.subscribe" => return Ok(json!({ "subscription": "sub-1" })),
-            "browsingContext.getTree" => {
-                return Ok(json!({ "contexts": self.tree.lock().unwrap().clone() }));
-            }
-            _ => {}
-        }
-        match (self.handler)(method, &params) {
-            Some(result) => result,
-            None => std::future::pending().await,
+        let reply = match method {
+            "session.subscribe" => Some(Ok(json!({ "subscription": "sub-1" }))),
+            "browsingContext.getTree" => Some(Ok(json!({ "contexts": self.tree.lock().unwrap().clone() }))),
+            _ => (self.handler)(method, &params),
+        };
+        match reply {
+            Some(result) => Ok(Box::pin(std::future::ready(result))),
+            None => Ok(Box::pin(std::future::pending())),
         }
     }
 
@@ -662,6 +668,39 @@ async fn frameless_tab_skips_per_key_and_per_move_sandbox_evals() {
     let last_action = fake.sent("input.performActions").last().unwrap().clone();
     assert_eq!(last_action["actions"][0]["actions"][0]["x"], 799.0);
     assert_eq!(last_action["actions"][0]["actions"][0]["y"], 599.0);
+}
+
+#[tokio::test]
+async fn frameless_tab_rereads_a_grown_viewport_instead_of_clamping() {
+    use browse_core::{Modifiers, PointerEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let fake = Fake::new(move |method, _| match method {
+        "script.callFunction" => {
+            let (w, h) = if counter.fetch_add(1, Ordering::SeqCst) == 0 { (500, 400) } else { (1000, 759) };
+            Some(Ok(json!({
+                "type": "success",
+                "result": { "type": "array", "value": [{ "type": "number", "value": w }, { "type": "number", "value": h }] }
+            })))
+        }
+        _ => Some(Ok(json!({}))),
+    });
+    fake.set_tree(json!([{ "context": "top", "url": "http://a/", "parent": null, "children": [] }]));
+    let tab = attach(&fake).await;
+
+    tab.pointer(PointerEvent::Move { x: 40.0, y: 30.0, modifiers: Modifiers::NONE }).await.unwrap();
+    assert_eq!(fake.sent("script.callFunction").len(), 1);
+    // The window grew to 1000x759: a point past the old 500x400 reads the size again and lands where it was aimed.
+    tab.pointer(PointerEvent::Move { x: 959.0, y: 728.0, modifiers: Modifiers::NONE }).await.unwrap();
+    assert_eq!(fake.sent("script.callFunction").len(), 2, "a point past the cached size rereads it");
+    let last = fake.sent("input.performActions").last().unwrap().clone();
+    assert_eq!(last["actions"][0]["actions"][0]["x"], 959.0);
+    assert_eq!(last["actions"][0]["actions"][0]["y"], 728.0);
+    // Points inside the new size use the cache again.
+    tab.pointer(PointerEvent::Move { x: 900.0, y: 700.0, modifiers: Modifiers::NONE }).await.unwrap();
+    assert_eq!(fake.sent("script.callFunction").len(), 2);
 }
 
 #[tokio::test]
