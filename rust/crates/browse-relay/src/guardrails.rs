@@ -36,6 +36,7 @@ const READ_ONLY_ALLOWED: &[&str] = &[
     "Page.createIsolatedWorld",
     "Page.setLifecycleEventsEnabled",
     "Runtime.callFunctionOn",
+    "Runtime.discardConsoleEntries",
     "Runtime.evaluate",
     "Runtime.getProperties",
     "Runtime.releaseObject",
@@ -70,6 +71,38 @@ const READ_ONLY_SUBSCRIPTION_DOMAINS: &[&str] = &["Accessibility.", "DOM.", "Log
 fn read_only_allowed(method: &str) -> bool {
     READ_ONLY_ALLOWED.contains(&method)
         || ((method.ends_with(".enable") || method.ends_with(".disable")) && READ_ONLY_SUBSCRIPTION_DOMAINS.iter().any(|d| method.starts_with(d)))
+}
+
+fn is_file_chooser_cleanup(method: &str, params: &Value) -> bool {
+    method == "Page.setInterceptFileChooserDialog"
+        && matches!(params.as_object(), Some(map) if map.len() == 1 && map.get("enabled") == Some(&Value::Bool(false)))
+}
+
+fn is_drag_intercept_cleanup(method: &str, params: &Value) -> bool {
+    method == "Input.setInterceptDrags"
+        && matches!(params.as_object(), Some(map) if map.len() == 1 && map.get("enabled") == Some(&Value::Bool(false)))
+}
+
+/// Whether a CDP command may still be queued through `TabCdp` while a handoff is waiting on the user.
+/// Preserves read-only/inspection and capture commands, file-chooser and drag-intercept disarm cleanup, and
+/// `Page.handleJavaScriptDialog` (so a blocking dialog can still be answered), while refusing
+/// input, navigation, uploads, and emulation/state writes.
+pub(crate) fn allowed_during_handoff(method: &str, params: &Value) -> bool {
+    if method == "Emulation.setFocusEmulationEnabled" {
+        return params.get("enabled") == Some(&Value::Bool(false));
+    }
+    read_only_allowed(method)
+        || is_file_chooser_cleanup(method, params)
+        || is_drag_intercept_cleanup(method, params)
+        || matches!(
+            method,
+            "Page.handleJavaScriptDialog"
+                | "Page.startScreencast"
+                | "Page.stopScreencast"
+                | "Page.screencastFrameAck"
+                | "Network.getResponseBody"
+                | "Network.getRequestPostData"
+        )
 }
 
 const COOKIE_READS: &[&str] = &["Storage.getCookies", "Network.getAllCookies", "Network.getCookies"];
@@ -175,9 +208,7 @@ fn guard_with(method: &str, params: &Value, read_only: bool, allow_foreground: b
         ));
     }
     // Turning file chooser interception off is cleanup, never input: a read-only tab must still do it.
-    let file_chooser_cleanup = method == "Page.setInterceptFileChooserDialog"
-        && matches!(params.as_object(), Some(map) if map.len() == 1 && map.get("enabled") == Some(&Value::Bool(false)));
-    if read_only && !read_only_allowed(method) && !file_chooser_cleanup {
+    if read_only && !read_only_allowed(method) && !is_file_chooser_cleanup(method, params) {
         return Some(browse_core::read_only_refusal(method));
     }
     if method == "Page.bringToFront" && !allow_foreground {
@@ -284,6 +315,7 @@ mod tests {
         let urls = || vec!["https://app.example.com/x".to_string()];
         assert!(guard("Browser.close", &json!({}), false, &urls).is_some());
         assert!(guard("Input.dispatchMouseEvent", &json!({}), true, &urls).is_some());
+        assert!(guard("Runtime.discardConsoleEntries", &json!({}), true, &urls).is_none());
         assert!(guard("Runtime.evaluate", &json!({}), true, &urls).is_none());
         assert!(guard("Runtime.terminateExecution", &json!({}), true, &urls).is_none());
         assert!(guard("Page.enable", &json!({}), true, &urls).is_none());
@@ -333,5 +365,16 @@ mod tests {
         assert!(!is_restricted_url("https://example.com"));
         assert!(guard("Page.navigate", &json!({"url": "CHROME://settings"}), false, &urls).is_some());
         assert!(guard("Page.navigate", &json!({"url": "Edge://settings"}), false, &urls).is_some());
+    }
+
+    #[test]
+    fn handoff_allows_exact_drag_intercept_disarm() {
+        assert!(allowed_during_handoff("Input.setInterceptDrags", &json!({"enabled": false})));
+        assert!(!allowed_during_handoff("Input.setInterceptDrags", &json!({"enabled": true})));
+        assert!(!allowed_during_handoff("Input.setInterceptDrags", &json!({})));
+        assert!(!allowed_during_handoff("Input.setInterceptDrags", &json!({"enabled": "false"})));
+        assert!(!allowed_during_handoff("Input.setInterceptDrags", &json!({"enabled": false, "extra": true})));
+        assert!(allowed_during_handoff("Emulation.setFocusEmulationEnabled", &json!({"enabled": false})));
+        assert!(!allowed_during_handoff("Emulation.setFocusEmulationEnabled", &json!({"enabled": true})));
     }
 }

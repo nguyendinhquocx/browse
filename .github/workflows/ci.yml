@@ -23,8 +23,7 @@ env:
   ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
   CARGO_ZIGBUILD_VERSION: "0.24.1"
 
-# The CLI ships from rust/; cli/ (the TypeScript CLI) stays in the repository as the reference the Rust one follows, and
-# CI no longer builds or tests it.
+# The CLI, relay and MCP server ship from rust/.
 jobs:
   check:
     name: Extension and release scripts
@@ -113,7 +112,7 @@ jobs:
       # and MCP server.
       - name: Build, pack and install the linux-x64 package
         run: |
-          version=$(node -p 'require("./cli/package.json").version')
+          version=$(node -p 'require("./package.json").version')
           (cd rust && BROWSE_VERSION="$version" cargo zigbuild --release --locked -p browse --target x86_64-unknown-linux-gnu.2.17)
           mkdir -p "$RUNNER_TEMP/rust/linux-x64"
           cp rust/target/x86_64-unknown-linux-gnu/release/browse "$RUNNER_TEMP/rust/linux-x64/browse"

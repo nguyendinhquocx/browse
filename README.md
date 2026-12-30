@@ -348,6 +348,11 @@ extension from your browser to finish.
   human-like `fill` types short Cyrillic and Greek input values key by key. Accented letters are still inserted text.
   **Shift+Enter for new lines**: `type` takes `shiftEnter: true`, which types each newline in `text` as Shift+Enter
   instead of Enter, so a multi-line message goes into a web chat or rich-text editor that sends on Enter as one draft.
+  **Copy setup prompt from the toolbar menu** adds **Copy agent setup prompt** to the menu you get by right-clicking the
+  browse button (Chromium): it copies the prompt from the setup guide, to paste into another agent on this computer,
+  and leaves the current tab alone. Turning it on makes your browser ask to let browse change what you copy and paste;
+  decline and it stays off. If copying fails, the setup guide opens with the prompt. It's turned on only on the
+  options page, not with `OPENCODE_BROWSER_LABS`.
   Labs features only work in browsers that have the Chromium browse extension. On a machine where opening the options
   page isn't practical (headless, Docker, systemd), `OPENCODE_BROWSER_LABS` on the relay turns them on instead.
 
@@ -381,8 +386,8 @@ reuses its row for another item (a list that shifts the remaining items up after
 its row, instead of acting on another item; take a new snapshot after an action that changes a list. A snapshot scoped with `within` (an iframe, a dialog)
 leaves the refs of the earlier snapshot of the page working. A selector that matches nothing on the page but does
 inside an iframe fails naming that iframe and how to reach into it. An `eval` in its default isolated world that fails
-on a global the page defined (`turnstile is not defined`, or reading a property of it) says so and suggests
-`world: "main"`.
+on a missing global (`turnstile is not defined`, or reading a property of it) suggests retrying with
+`world: "main"` if it is a page global, without probing the main world.
 
 Everything is a CLI too: `browse navigate https://example.com` prints the new tab's id, then `browse snapshot --tab
 <id>`, `browse click e12 --tab <id>`, `browse execute --file script.js`. `browse tools` lists them and `browse <tool>
@@ -418,7 +423,9 @@ the relay over a WebSocket and runs its commands in your browser through `chrome
 Permissions: `debugger`, `tabs`, `tabGroups`, `storage`, `alarms`, `scripting` (to add the handoff card only to tabs
 agents use), `webNavigation` (to keep popups agents open with their other tabs), `webRequest` (observe only: to see
 when a page an agent just opened has finished loading), `notifications` (to tell you an agent needs you while it
-records a tab), and access to all sites so agents can work wherever you ask. Nothing leaves your
+records a tab), and access to all sites so agents can work wherever you ask. Optional, asked for only
+when you turn on **Copy setup prompt from the toolbar menu** in Labs and given back when you turn it off:
+`contextMenus`, `offscreen` and `clipboardWrite`. Nothing leaves your
 computer except what your agent sends to its model provider; see the [privacy policy](store/privacy-policy.md).
 
 ## Security
@@ -522,8 +529,8 @@ cd rust && cargo test --workspace && cargo run -p browse -- status
 A build from a checkout (`cargo run -p browse -- install`) is used in place and never updates itself. The extension in
 `dist/` keeps the manifest key, so it loads with the unpacked ID the relay trusts; run `browse pair` to pair it.
 [RELEASING.md](RELEASING.md) has the release flow (dev builds from every push to `dev`; stable releases only from the
-Release workflow in GitHub Actions), and [rust/PLAN.md](rust/PLAN.md) the layout of the Rust crates. `cli/` is the
-earlier TypeScript implementation, kept as a reference.
+Release workflow in GitHub Actions), and [rust/PLAN.md](rust/PLAN.md) the layout of the Rust crates. The retired
+TypeScript CLI (`cli/`) was removed and remains in git history.
 
 ## Contributing
 

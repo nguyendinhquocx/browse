@@ -319,6 +319,7 @@ impl Relay {
     /// tab's.
     pub fn note_call_tab(self: &Arc<Self>, tab: i64) {
         let Ok(id) = crate::serve::CALL.try_with(|id| *id) else { return };
+        let interactive = Self::active_tool_is_interactive();
         let fresh = {
             let mut st = self.st();
             let was = st.tab_busy(tab);
@@ -326,13 +327,45 @@ impl Relay {
                 entry.touch();
             }
             match st.calls.running.get_mut(&id) {
-                Some(call) => call.tabs.insert(tab) && !was,
+                Some(call) => {
+                    if interactive {
+                        call.interactive_tabs.insert(tab);
+                    }
+                    call.tabs.insert(tab) && !was
+                }
                 None => false,
             }
         };
         if fresh {
             self.refresh_presentation(tab, false);
         }
+    }
+
+    /// Marks `tab` as interactively driven by the running call (for example when `execute` invokes an interactive
+    /// sub-tool through `ToolContext::check_input`, before its first CDP command).
+    pub(crate) fn note_interactive_tab(&self, tab: i64) {
+        let Ok(id) = crate::serve::CALL.try_with(|id| *id) else { return };
+        if let Some(call) = self.st().calls.running.get_mut(&id) {
+            call.interactive_tabs.insert(tab);
+        }
+    }
+
+    /// Whether the tool currently running on this task (preferring an `execute` sub-tool over `execute`) is interactive.
+    fn active_tool_is_interactive() -> bool {
+        browse_page::with_script_tool(crate::cdp::is_interactive_tool)
+            .unwrap_or_else(|| crate::serve::TOOL.try_with(|name| crate::cdp::is_interactive_tool(name)).unwrap_or(false))
+    }
+
+    /// Whether the active call is performing an interactive action on `tab`.
+    pub(crate) fn call_is_interactive(&self, tab: i64) -> bool {
+        if Self::active_tool_is_interactive() {
+            return true;
+        }
+        let st = self.st();
+        if let Ok(id) = crate::serve::CALL.try_with(|id| *id) {
+            return st.calls.running.get(&id).is_some_and(|call| call.interactive_tabs.contains(&tab));
+        }
+        st.calls.running.values().any(|call| call.interactive_tabs.contains(&tab))
     }
 
     /// Normalizes the options an agent opens a tab with: the allowlist parsed, the group label cleaned.
@@ -556,7 +589,7 @@ impl Relay {
                     value["crashed"] = true.into();
                 }
                 if let Some(handoff) = st.tabs.handoff(t.id()) {
-                    value["handoff"] = json!({ "message": handoff.message, "startedAt": handoff.started_at });
+                    value["handoff"] = json!(handoff.info());
                 }
                 value
             })
@@ -735,6 +768,10 @@ pub(crate) struct RelayTabPolicy {
     pub(crate) tab: TabId,
 }
 
+pub(crate) fn handoff_blocked_message(action: &str) -> String {
+    format!("browse blocked {action}: a handoff is waiting on the user in this tab; wait for them to click Continue, or call handoff with action \"cancel\" to take the tab back if they already replied in chat or no longer need it")
+}
+
 fn check_tab_input(st: &crate::relay::State, tab: TabId, action: &str) -> Result<(), String> {
     if st.tabs.options(tab).is_none() {
         return Err(format!("Tab {tab} is closed"));
@@ -747,7 +784,7 @@ fn check_tab_input(st: &crate::relay::State, tab: TabId, action: &str) -> Result
     }
     // Answering a JS dialog stays allowed during a handoff so a blocking dialog can still be accepted or dismissed.
     if action != "dialog" && st.tabs.has_handoff(tab) {
-        return Err(format!("browse blocked {action}: a handoff is waiting on the user in this tab"));
+        return Err(handoff_blocked_message(action));
     }
     Ok(())
 }
@@ -925,7 +962,11 @@ impl Browser for RelayBrowser {
         if self.0.st().tabs.is_away(tab) {
             self.0.await_tab(tab).await;
         }
-        check_tab_input(&self.0.st(), tab, action)
+        check_tab_input(&self.0.st(), tab, action)?;
+        if crate::cdp::is_interactive_tool(action) {
+            self.0.note_interactive_tab(tab);
+        }
+        Ok(())
     }
 
     /// A numeric tab id, or a caller-chosen id like `work-mail`.
@@ -935,11 +976,27 @@ impl Browser for RelayBrowser {
             browse_core::TabArg::Chosen(chosen) => self.0.resolve_chosen_tab(&chosen),
         }
     }
+
+    fn resolve_tab_for_cancel(&self, value: &Value) -> anyhow::Result<TabId> {
+        match browse_core::tab_argument(value)? {
+            browse_core::TabArg::Id(tab) => Ok(tab),
+            browse_core::TabArg::Chosen(chosen) => self.0.resolve_chosen_tab_including_away(&chosen),
+        }
+    }
 }
 
 impl Relay {
     /// The tab a caller-chosen id like `work-mail` stands for, or why it can't be used.
     pub fn resolve_chosen_tab(&self, chosen: &str) -> anyhow::Result<TabId> {
+        self.resolve_chosen_tab_inner(chosen, false)
+    }
+
+    /// Atomically resolves an active or `Away` caller-chosen id under one state lock without waiting for reconnect.
+    pub fn resolve_chosen_tab_including_away(&self, chosen: &str) -> anyhow::Result<TabId> {
+        self.resolve_chosen_tab_inner(chosen, true)
+    }
+
+    fn resolve_chosen_tab_inner(&self, chosen: &str, allow_away: bool) -> anyhow::Result<TabId> {
         if !browse_core::valid_chosen_id(chosen) {
             bail!("tab must be a numeric tab id (from navigate or tabs) or a chosen id like `work-mail` (lowercase letters, digits and dashes, starting with a letter), not {chosen:?}");
         }
@@ -947,7 +1004,10 @@ impl Relay {
         if let Some(tab) = st.tabs.tab_by_chosen(chosen) {
             return Ok(tab);
         }
-        if st.tabs.away_tab_by_chosen(chosen).is_some() {
+        if let Some(tab) = st.tabs.away_tab_by_chosen(chosen) {
+            if allow_away {
+                return Ok(tab);
+            }
             bail!("`{chosen}` is in a browser that isn't connected right now. Open that browser and try again; browse gives the tab back when it reconnects.");
         }
         if let Some(gone) = st.tabs.gone_tab_by_chosen(chosen) {

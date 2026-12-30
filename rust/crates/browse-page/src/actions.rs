@@ -224,6 +224,8 @@ async fn reach(page: &Arc<TabPage>, input: &mut Input<'_>, resolved: &Resolved, 
                         .saturating_duration_since(Instant::now())
                         .clamp(Duration::from_millis(250), HIT_SYNC_WAIT);
                     input.expect_frame(element.clone(), name, mapped.point, local_point, wait);
+                } else {
+                    input.expect_hit_target(element.clone(), name, mapped.point, local_point);
                 }
                 return Ok(Some(mapped.point));
             }
@@ -298,7 +300,9 @@ pub(crate) async fn hit_test(page: &Arc<TabPage>, element: &Element, local: Poin
     Ok(None)
 }
 
-/// Scrolls an element into view; with human input, the page first scrolls toward it in wheel flicks.
+/// Scrolls an element into view; with human input, the page (or a clipping nested scroller) first scrolls toward it in
+/// wheel flicks, then `scroll_element_into_view` confirms visibility (via `IntersectionObserver` on foreground tabs,
+/// falling back to the synchronous check when hidden or timed out).
 pub async fn scroll_into_view(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Element) -> Result<()> {
     if input.human() && element.frame == page.main_frame() {
         human_scroll(page, input, element).await?;
@@ -313,33 +317,108 @@ async fn human_scroll(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Elem
         return Ok(());
     }
     let goal = height * human::random(0.35, 0.5);
-    let measure = || async {
+    let read_rect = || async {
         let rect = page.call_element(element, "rect", vec![], false).await.ok()?;
-        let top = rect["y"].as_f64()?;
-        let bottom = top + rect["height"].as_f64()?;
-        Some(((top + bottom) / 2.0 - goal, top >= 0.0 && bottom <= height))
+        let x = rect["x"].as_f64()?;
+        let y = rect["y"].as_f64()?;
+        let h = rect["height"].as_f64()?;
+        Some((x, y, y + h))
     };
-    let Some(mut at) = measure().await else { return Ok(()) };
-    if at.1 {
-        return Ok(());
-    }
-    let pointer = match input.pointer() {
-        Some(pointer) => pointer,
-        None => {
-            let rest = Point { x: width * human::random(0.35, 0.65), y: height * human::random(0.35, 0.65) };
-            input.move_to(rest, 1).await?
-        }
+    let read_info = |pointer: Option<Point>| async move {
+        let preferred = pointer.map(|p| json!({ "x": p.x, "y": p.y })).unwrap_or(Value::Null);
+        let anchor = json!([human::random(0.35, 0.65), human::random(0.35, 0.65)]);
+        page.call_element(element, "scrollChain", vec![v(true), v(preferred), v(anchor)], false).await.ok()
     };
     let read_scroll = || page.call_value(&element.frame, "scrollState", vec![v(Value::Null)], false);
     let read_chain = || page.call_element(element, "scrollChain", vec![], false);
+
+    let mut info = read_info(input.pointer()).await;
+    if info.as_ref().and_then(|val| val["visible"].as_bool()) == Some(true) {
+        return Ok(());
+    }
+    let Some(mut elem_rect) = read_rect().await else { return Ok(()) };
+    let mut page_pointer: Option<Point> = None;
+    let mut scrolled_nested = false;
+
     for _ in 0..12 {
-        if at.0.abs() <= 2.0 {
+        let scroller = info.as_ref().and_then(|val| crate::scrolling::NestedScroller::from_value(&val["scroller"]));
+        if let Some(sc) = scroller
+            && let Some(vis) = sc.visible_box
+        {
+            // Defer straight to native `scrollIntoView` when the visible nested scroller has no verified wheel point
+            // (for example, covered by a scrollable overlay).
+            let Some(at) = sc.point else {
+                break;
+            };
+            let cap = human::random(450.0, 900.0);
+            let step_x = if sc.dx.abs() < 1.0 { 0.0 } else { sc.dx.signum() * sc.dx.abs().min(cap) };
+            let step_y = if sc.dy.abs() < 1.0 { 0.0 } else { sc.dy.signum() * sc.dy.abs().min(cap) };
+            if step_x == 0.0 && step_y == 0.0 {
+                break;
+            }
+            let chain_start = info.clone();
+            let slow = match input.pointer() {
+                Some(p) if vis.contains_inside(p) && p.x.round() == at.x && p.y.round() == at.y => {
+                    input.wheel_timed_at(at, step_x, step_y).await?
+                }
+                _ => {
+                    input.mark_aimed(at);
+                    input.wheel_timed(at, step_x, step_y).await?
+                }
+            };
+            scrolled_nested = true;
+            let settle_began = Instant::now();
+            if let Some(ref start) = chain_start {
+                let patience = if slow || sc.hidden {
+                    crate::scrolling::Patience::HIDDEN
+                } else {
+                    crate::scrolling::Patience::VISIBLE
+                };
+                let _ = crate::scrolling::settle_scroll(&read_chain, start, None, patience).await;
+            }
+            info = read_info(input.pointer()).await;
+            if info.as_ref().and_then(|val| val["visible"].as_bool()) == Some(true) {
+                break;
+            }
+            let Some(next_rect) = read_rect().await else { break };
+            if (next_rect.0 - elem_rect.0).abs() < 1.0 && (next_rect.1 - elem_rect.1).abs() < 1.0 {
+                break;
+            }
+            elem_rect = next_rect;
+            // Once a throttled tab's flick has landed, let `scroll_element_into_view` finish the jump instead of
+            // queueing more ~1 Hz flicks.
+            if slow {
+                break;
+            }
+            human::sleep_ms(human::random(90.0, 240.0) - settle_began.elapsed().as_secs_f64() * 1000.0).await;
+            continue;
+        }
+
+        // Scroll the page toward an offscreen clipping scroller when one exists, otherwise toward the element itself.
+        let (top, bottom) = match scroller {
+            Some(sc) => (sc.rect.y, sc.rect.y + sc.rect.height),
+            None => (elem_rect.1, elem_rect.2),
+        };
+        let delta = (top + bottom) / 2.0 - goal;
+        if (top >= 0.0 && bottom <= height) || delta.abs() <= 2.0 {
             break;
         }
-        let amount = at.0.signum() * at.0.abs().min(human::random(450.0, 900.0));
+        let pointer = match page_pointer {
+            Some(p) => p,
+            None if scrolled_nested => crate::scrolling::page_scroll_point(page, &element.frame, input).await?,
+            None => match input.pointer() {
+                Some(p) => p,
+                None => {
+                    let rest = Point { x: width * human::random(0.35, 0.65), y: height * human::random(0.35, 0.65) };
+                    input.move_to(rest, 1).await?
+                }
+            },
+        };
+        page_pointer = Some(pointer);
+        let amount = delta.signum() * delta.abs().min(human::random(450.0, 900.0));
         let start = read_scroll().await.ok();
         let room = start.as_ref().is_some_and(|s| crate::scrolling::has_room(s, 0.0, amount));
-        let chain_start = if room { None } else { read_chain().await.ok() };
+        let chain_start = if room { None } else { info.clone() };
         let slow = input.wheel_timed(pointer, 0.0, amount).await?;
         let settle_began = Instant::now();
         // Chromium can ack `mouseWheel` a full compositor tick before committing the scroll offset, so wait for the
@@ -352,14 +431,25 @@ async fn human_scroll(page: &Arc<TabPage>, input: &mut Input<'_>, element: &Elem
         } else if slow && let Some(ref chain_start) = chain_start {
             let _ = crate::scrolling::settle_scroll(&read_chain, chain_start, None, crate::scrolling::Patience::HIDDEN).await;
         }
-        let Some(next) = measure().await else { break };
-        if (next.0 - at.0).abs() < 1.0 {
+        info = read_info(input.pointer()).await;
+        if info.as_ref().and_then(|val| val["visible"].as_bool()) == Some(true) {
             break;
         }
-        at = next;
+        let Some(next_rect) = read_rect().await else { break };
+        if (next_rect.1 - elem_rect.1).abs() < 1.0 {
+            break;
+        }
+        elem_rect = next_rect;
         // Once a throttled tab's flick has landed, let `scroll_element_into_view` finish the jump instead of
         // queueing more ~1 Hz flicks.
-        if slow || at.1 || at.0.abs() <= 2.0 {
+        if slow {
+            break;
+        }
+        let next_has_scroller = info
+            .as_ref()
+            .and_then(|val| crate::scrolling::NestedScroller::from_value(&val["scroller"]))
+            .is_some();
+        if !next_has_scroller && elem_rect.1 >= 0.0 && elem_rect.2 <= height {
             break;
         }
         human::sleep_ms(human::random(90.0, 240.0) - settle_began.elapsed().as_secs_f64() * 1000.0).await;
@@ -463,6 +553,84 @@ pub async fn release_modifiers(input: &mut Input<'_>, held: &[crate::input::KeyD
     Ok(())
 }
 
+/// Inspects an editable field for human `fill` without calling `selectText()` first, returning its fill state and
+/// whether it currently holds content that needs `ControlOrMeta+a`. Returns `None` when the caller should fall back
+/// to the standard `fill` helper (for example, to report its exact validation error).
+async fn inspect_human_fill(page: &TabPage, element: &Element, text: &str) -> Option<(String, bool)> {
+    const DECLARATION: &str = r#"function (element, value) {
+        const target = this.inj.retarget(element, "follow-label");
+        if (!target || !target.isConnected) return { state: "error:notconnected", nonEmpty: false };
+        const tag = target.nodeName.toLowerCase();
+        if (tag === "input") {
+            const type = typeof target.type === "string" ? target.type.toLowerCase() : "";
+            if (["color", "date", "time", "datetime-local", "month", "range", "week"].includes(type)) {
+                return { state: "needsvalue", nonEmpty: false };
+            }
+            if (!["", "email", "number", "password", "search", "tel", "text", "url"].includes(type)) {
+                return null;
+            }
+            if (type === "number" && isNaN(Number(String(value).trim()))) {
+                return null;
+            }
+            const nonEmpty = (typeof target.value === "string" && target.value.length > 0) || !!(target.validity && target.validity.badInput);
+            return { state: "needsinput", nonEmpty };
+        }
+        if (tag === "textarea") {
+            return { state: "needsinput", nonEmpty: typeof target.value === "string" && target.value.length > 0 };
+        }
+        if (target.isContentEditable) {
+            return { state: "needsinput", nonEmpty: (target.textContent || "").length > 0 || target.children.length > 0 };
+        }
+        return null;
+    }"#;
+    let args = [browse_core::Arg::Ref(element.handle.clone()), browse_core::Arg::Json(json!(text))];
+    let info = page.call_helpers_fn(&element.frame, DECLARATION, &args, false, true).await.ok()?;
+    let state = info.get("state")?.as_str()?.to_string();
+    let non_empty = info.get("nonEmpty").and_then(Value::as_bool).unwrap_or(false);
+    Some((state, non_empty))
+}
+
+/// Whether a focused editable field's selection covers its full value after `ControlOrMeta+a`.
+async fn is_all_selected(page: &TabPage, element: &Element) -> bool {
+    const DECLARATION: &str = r#"function (element) {
+        const target = this.inj.retarget(element, "follow-label");
+        if (!target || !target.isConnected) return false;
+        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+            try {
+                if (target.selectionStart === null || target.selectionEnd === null) {
+                    // email and number inputs expose null selectionStart/End per the HTML spec, so selection cannot be
+                    // verified (a keydown handler may have called preventDefault()); fall back to selectText().
+                    return false;
+                }
+                return target.selectionStart === 0 && target.selectionEnd === target.value.length;
+            } catch {
+                return false;
+            }
+        }
+        if (target.isContentEditable) {
+            const doc = target.ownerDocument;
+            const sel = doc && doc.getSelection();
+            if (!sel || sel.rangeCount !== 1 || sel.isCollapsed) return false;
+            try {
+                const range = sel.getRangeAt(0);
+                const full = doc.createRange();
+                full.selectNodeContents(target);
+                return range.compareBoundaryPoints(Range.START_TO_START, full) <= 0
+                    && range.compareBoundaryPoints(Range.END_TO_END, full) >= 0;
+            } catch {
+                return false;
+            }
+        }
+        return false;
+    }"#;
+    let args = [browse_core::Arg::Ref(element.handle.clone())];
+    page.call_helpers_fn(&element.frame, DECLARATION, &args, false, true)
+        .await
+        .ok()
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
 /// Prepare a field for replacement. CodeMirror can discard a DOM selection while its iframe lacks browser focus.
 pub async fn prepare_fill(page: &TabPage, input: &mut Input<'_>, element: &Element, point: Option<Point>, kind: &str, text: &str) -> Result<Value> {
     let frame_editor = kind == "contenteditable" && element.frame != page.main_frame();
@@ -482,6 +650,43 @@ pub async fn prepare_fill(page: &TabPage, input: &mut Input<'_>, element: &Eleme
     // third argument, so fail closed there.
     let mut dom_mutating = !matches!(kind, "text-input" | "number" | "textarea" | "contenteditable")
         || !page.driver().native_keyboard();
+    // With human input on native-keyboard drivers, select existing content via ControlOrMeta+a and keep
+    // `selectText()` only as a fallback when the shortcut did not select the whole field. Child-frame
+    // contenteditable editors keep the path below so virtualized editors retain their full-document selection.
+    if input.human() && !dom_mutating && !frame_editor {
+        match inspect_human_fill(page, element, text).await {
+            Some((state, _)) if state == "error:notconnected" => return Ok(json!("error:notconnected")),
+            Some((state, _)) if state == "needsvalue" => dom_mutating = true,
+            Some((state, non_empty)) if state == "needsinput" => {
+                let mut is_focused = page.call_element(element, "isFocused", vec![], false).await?.as_bool() == Some(true);
+                if !is_focused {
+                    let res = page.call_element(element, "focusForTyping", vec![], true).await?;
+                    if res.as_str() == Some("error:notconnected") {
+                        return Ok(json!("error:notconnected"));
+                    }
+                    is_focused = page.call_element(element, "isFocused", vec![], false).await?.as_bool() == Some(true);
+                }
+                if non_empty && is_focused {
+                    input.press("ControlOrMeta+a").await?;
+                    if !is_all_selected(page, element).await {
+                        let res = page.call_element(element, "selectText", vec![], true).await?;
+                        if res.as_str() == Some("error:notconnected") {
+                            return Ok(json!("error:notconnected"));
+                        }
+                    }
+                }
+                return Ok(json!("needsinput"));
+            }
+            _ => {}
+        }
+    }
+    if input.human()
+        && page.driver().native_keyboard()
+        && dom_mutating
+        && let Some(state) = crate::fill_controls::try_fill(page, input, element, point, text).await?
+    {
+        return Ok(state);
+    }
     let mut filled = if dom_mutating {
         page.call_element(element, "fill", vec![v(text)], true).await
     } else {
@@ -552,9 +757,13 @@ pub(crate) async fn drag_ends(page: &Arc<TabPage>, tab_state: &PageTab, input: &
     let mut retried = false;
     loop {
         let (source, from_at) = locate(page, tab_state, input, from_spec, options).await?;
+        // Hold the source's pending hit-test expectation across destination lookup so scrolling `to` into view
+        // (`human_scroll` -> `wheel_timed` -> `move_to`) cannot consume it before `Input::drag` approaches `from`.
+        let source_target = input.take_expected_target();
         let before = page_box(page, &source).await;
         let (target, to_at) = locate(page, tab_state, input, to_spec, to_options).await?;
         if !box_moved(before, page_box(page, &source).await) {
+            input.restore_expected_target(source_target);
             let end = |spec: &Spec, resolved: &Resolved, at| DragEnd { label: Some(crate::tools::target_label(spec, &resolved.label)), at };
             return Ok((end(from_spec, &source, from_at), end(to_spec, &target, to_at)));
         }

@@ -664,7 +664,7 @@ async fn emulation_and_unsupported_settings() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sessions_end_so_the_next_client_can_connect() {
-    let Some(firefox) = support::launch().await else {
+    let Some(mut firefox) = support::launch().await else {
         eprintln!("no Firefox found; skipping");
         return;
     };
@@ -711,6 +711,7 @@ async fn sessions_end_so_the_next_client_can_connect() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let third = browse_bidi::BiDiBrowserDriver::connect(&firefox.ws).await.expect("a dropped client ends its session");
     third.shutdown().await;
+    firefox.stop().await;
 }
 
 
@@ -799,17 +800,60 @@ async fn keys_and_focus_changes_work_in_a_background_tab() {
 <button id=save onclick="log('save')">Save</button>
 <button id=held onkeypress="event.preventDefault()" onclick="log('held')">Held</button>
 <input type=checkbox id=agree onchange="log('agree')">
-<input id=email onblur="log('blur')" onchange="log('change')"> <input id=city>
+<input id=email onblur="log('blur:' + (event.view === window))" onchange="log('change')">
+<input id=city onfocus="log('focus:' + (event.view === window))" onmouseup="log('mouseup')">
+<input id=zip style="position:fixed;left:10px;top:120px;width:80px;height:30px" onfocus="log('zip-focus:' + (event.view === window))" onmouseup="log('zip-up')">
 <script>function log(x) { document.title += ' ' + x }</script>"#,
     );
-    h.json("navigate", json!({ "url": url })).await;
+    let nav = h.json("navigate", json!({ "url": url })).await;
+    assert_eq!(nav["title"], "log:", "{nav}");
     h.ok("press", json!({ "selector": "#save", "key": "Enter" })).await;
     // A key the page cancels activates nothing.
     h.ok("press", json!({ "selector": "#held", "key": "Enter" })).await;
     h.ok("press", json!({ "selector": "#agree", "key": "Space" })).await;
     h.ok("type", json!({ "selector": "#email", "text": "nope" })).await;
     h.ok("click", json!({ "selector": "#city" })).await;
-    assert_eq!(h.eval("document.title").await, "log: save agree change blur");
+    assert_eq!(h.eval("document.title").await, "log: save agree change blur:true focus:true mouseup");
+
+    // Focus also syncs after mousedown while the button is still held, before any mouseup is sent.
+    let (x, y) = (50.0, 135.0);
+    h.tab
+        .pointer(browse_core::PointerEvent::Down {
+            x,
+            y,
+            button: browse_core::MouseButton::Left,
+            click_count: 1,
+            modifiers: browse_core::Modifiers::NONE,
+        })
+        .await
+        .unwrap();
+    // Moving to the same point flushes the buffered press without sending pointerUp.
+    h.tab
+        .pointer(browse_core::PointerEvent::Move { x, y, modifiers: browse_core::Modifiers::NONE })
+        .await
+        .unwrap();
+    let held = "log: save agree change blur:true focus:true mouseup zip-focus:true";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.eval("document.title").await != held {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("focus fires after mousedown before mouseup");
+    h.tab
+        .pointer(browse_core::PointerEvent::Up {
+            x,
+            y,
+            button: browse_core::MouseButton::Left,
+            click_count: 1,
+            modifiers: browse_core::Modifiers::NONE,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.eval("document.title").await,
+        "log: save agree change blur:true focus:true mouseup zip-focus:true zip-up"
+    );
     h.finish().await;
 }
 
